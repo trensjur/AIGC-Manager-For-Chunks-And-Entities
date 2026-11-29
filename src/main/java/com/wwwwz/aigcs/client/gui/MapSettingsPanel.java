@@ -831,23 +831,6 @@ public final class MapSettingsPanel {
         return label;
     }
 
-    private void selectRow(int entryWidth, Component label, Component tooltip, Runnable action) {
-        int widgetY = this.cursor;
-        if (this.isVisible(widgetY, ENTRY_HEIGHT)) {
-            Button button = Button.builder(label, ignored -> action.run())
-                    .bounds(this.x + 6, widgetY, entryWidth, ENTRY_HEIGHT)
-                    .build();
-            if (this.lockedTooltipKey != null) {
-                button.active = false;
-                tip(button, this.lockedTooltipKey);
-            } else {
-                button.setTooltip(Tooltip.create(tooltip));
-            }
-            this.screen.addSidebarWidget(button);
-        }
-        this.cursor += ENTRY_HEIGHT + ENTRY_GAP;
-    }
-
     /**
      * Second level "chunk claim management" page.
      * <p>
