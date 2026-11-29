@@ -1,6 +1,7 @@
 package com.wwwwz.aigcs.client;
 
 import com.wwwwz.aigcs.client.claim.ClaimMessageMode;
+import com.wwwwz.aigcs.client.globe.GlobeProjection;
 import com.wwwwz.aigcs.client.hud.HudCorner;
 import com.wwwwz.aigcs.client.hud.HudMode;
 import com.wwwwz.aigcs.client.hud.HudRenderLayer;
@@ -592,6 +593,61 @@ public final class ClientConfig {
                         .comment("Opacity of the claim overlay stripes.")
                         .translation("m4cne.configuration.claims.opacity")
                         .defineInRange("claims.opacity", 0.55D, 0.0D, 1.0D);
+
+        // --------------------------------------------------------------- globe
+
+        public static final ModConfigSpec.BooleanValue GLOBE_ENABLED = BUILDER
+                        .comment("Render the world map as a sphere. Requires the AIGC`s Equal Earth Generator mod.",
+                                        "Enabled and configured from the \"Experimental settings\" page of the world map menu.")
+                        .translation("m4cne.configuration.globe.enabled")
+                        .define("globe.enabled", false);
+
+        public static final ModConfigSpec.EnumValue<GlobeProjection> GLOBE_PROJECTION = BUILDER
+                        .comment("Projection used to wrap the world map onto the sphere.",
+                                        "EQUAL_EARTH matches AIGC`s Equal Earth Generator, CRASTER_PARABOLIC matches tfc_eratosthenes.")
+                        .translation("m4cne.configuration.globe.projection")
+                        .defineEnum("globe.projection", GlobeProjection.EQUAL_EARTH);
+
+        public static final ModConfigSpec.IntValue GLOBE_TEXTURE_WIDTH = BUILDER
+                        .comment("Width of the baked planet texture. Higher values keep more map detail but use more memory.")
+                        .translation("m4cne.configuration.globe.textureWidth")
+                        .defineInRange("globe.textureWidth", 1024, 256, 4096);
+
+        public static final ModConfigSpec.IntValue GLOBE_TEXTURE_REFRESH_MS = BUILDER
+                        .comment("Minimum delay between two data driven planet texture refreshes, in milliseconds.",
+                                        "The planet reuses the world map texture; rotating or zooming never rebuilds it.")
+                        .translation("m4cne.configuration.globe.textureRefreshMs")
+                        .defineInRange("globe.textureRefreshMs", 2000, 250, 30000);
+
+        public static final ModConfigSpec.DoubleValue GLOBE_RENDER_SCALE = BUILDER
+                        .comment("Sphere render resolution relative to the map canvas.")
+                        .translation("m4cne.configuration.globe.renderScale")
+                        .defineInRange("globe.renderScale", 0.6D, 0.25D, 1.0D);
+
+        public static final ModConfigSpec.IntValue GLOBE_REBUILD_INTERVAL_MS = BUILDER
+                        .comment("Minimum time between two sphere rasterisations while rotating or zooming.")
+                        .translation("m4cne.configuration.globe.rebuildIntervalMs")
+                        .defineInRange("globe.rebuildIntervalMs", 40, 16, 1000);
+
+        public static final ModConfigSpec.BooleanValue GLOBE_OVERLAY_PRIME_MERIDIAN = BUILDER
+                        .comment("Draw the prime meridian layer on the planet sphere.")
+                        .translation("m4cne.configuration.globe.overlayPrimeMeridian")
+                        .define("globe.overlayPrimeMeridian", true);
+
+        public static final ModConfigSpec.BooleanValue GLOBE_OVERLAY_EQUATOR = BUILDER
+                        .comment("Draw the equator layer on the planet sphere.")
+                        .translation("m4cne.configuration.globe.overlayEquator")
+                        .define("globe.overlayEquator", true);
+
+        public static final ModConfigSpec.BooleanValue GLOBE_OVERLAY_POLES = BUILDER
+                        .comment("Draw the north and south pole markers on the planet sphere.")
+                        .translation("m4cne.configuration.globe.overlayPoles")
+                        .define("globe.overlayPoles", true);
+
+        public static final ModConfigSpec.DoubleValue GLOBE_OVERLAY_OPACITY = BUILDER
+                        .comment("Opacity of the planet overlay layers.")
+                        .translation("m4cne.configuration.globe.overlayOpacity")
+                        .defineInRange("globe.overlayOpacity", 0.65D, 0.0D, 1.0D);
 
         public static final ModConfigSpec SPEC = BUILDER.build();
 

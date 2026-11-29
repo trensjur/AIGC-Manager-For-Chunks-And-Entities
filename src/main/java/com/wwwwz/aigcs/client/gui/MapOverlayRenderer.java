@@ -13,6 +13,7 @@ import com.wwwwz.aigcs.client.claim.ClaimStore;
 import com.wwwwz.aigcs.client.chunk.ChunkQueryService;
 import com.wwwwz.aigcs.client.entity.ClientEntityMarkerCache;
 import com.wwwwz.aigcs.client.entity.EntityIconCache;
+import com.wwwwz.aigcs.client.geo.GeoFormatter;
 import com.wwwwz.aigcs.client.map.EntityDisplayMode;
 import com.wwwwz.aigcs.client.map.EntityMarkerStyle;
 import com.wwwwz.aigcs.client.map.HighlightedPlayers;
@@ -400,8 +401,11 @@ public final class MapOverlayRenderer {
         Font font = Minecraft.getInstance().font;
         List<Component> lines = new ArrayList<>();
         lines.add(marker.name().copy().withStyle(ChatFormatting.WHITE));
-        lines.add(Component.translatable("screen.m4cne.entity_info.coords",
-                Math.round(marker.x()), Math.round(marker.y()), Math.round(marker.z())));
+        Component coordinates = GeoFormatter.coordinates(Minecraft.getInstance().level,
+                marker.x(), marker.y(), marker.z());
+        lines.add(coordinates != null ? coordinates
+                : Component.translatable("screen.m4cne.entity_info.coords",
+                        Math.round(marker.x()), Math.round(marker.y()), Math.round(marker.z())));
         int width = 0;
         for (Component line : lines) {
             width = Math.max(width, font.width(line));
@@ -991,10 +995,13 @@ public final class MapOverlayRenderer {
         Font font = Minecraft.getInstance().font;
         List<Component> lines = new ArrayList<>();
         if (ClientConfig.HUD_SHOW_COORDINATES.getAsBoolean()) {
-            lines.add(Component.translatable("screen.m4cne.hud.coordinates",
-                    String.format(java.util.Locale.ROOT, "%.1f", player.getX()),
-                    String.format(java.util.Locale.ROOT, "%.1f", player.getY()),
-                    String.format(java.util.Locale.ROOT, "%.1f", player.getZ())));
+            Component coordinates = GeoFormatter.coordinates(Minecraft.getInstance().level,
+                    player.getX(), player.getY(), player.getZ());
+            lines.add(coordinates != null ? coordinates
+                    : Component.translatable("screen.m4cne.hud.coordinates",
+                            String.format(java.util.Locale.ROOT, "%.1f", player.getX()),
+                            String.format(java.util.Locale.ROOT, "%.1f", player.getY()),
+                            String.format(java.util.Locale.ROOT, "%.1f", player.getZ())));
         }
         ChunkPos chunk = player.chunkPosition();
         if (ClientConfig.HUD_SHOW_CHUNK_COORDINATES.getAsBoolean()) {
@@ -1063,6 +1070,11 @@ public final class MapOverlayRenderer {
         Font font = Minecraft.getInstance().font;
         List<Component> lines = new ArrayList<>();
         lines.add(Component.translatable("screen.m4cne.tooltip.chunk", chunkX, chunkZ));
+        Component geoLine = GeoFormatter.position(Minecraft.getInstance().level,
+                chunkX * 16.0D + 8.0D, chunkZ * 16.0D + 8.0D);
+        if (geoLine != null) {
+            lines.add(geoLine);
+        }
         if (entry == null) {
             lines.add(Component.translatable("screen.m4cne.tooltip.no_data"));
         } else {

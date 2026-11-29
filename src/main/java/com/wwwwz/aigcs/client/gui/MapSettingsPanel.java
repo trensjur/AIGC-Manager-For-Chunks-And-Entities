@@ -13,6 +13,7 @@ import com.wwwwz.aigcs.client.claim.ClaimStore;
 import com.wwwwz.aigcs.client.claim.ClaimSyncManager;
 import com.wwwwz.aigcs.client.claim.EntityRuleCatalog;
 import com.wwwwz.aigcs.client.chunk.ChunkQueryService;
+import com.wwwwz.aigcs.client.globe.GlobeProjection;
 import com.wwwwz.aigcs.client.gui.widget.MapColorButton;
 import com.wwwwz.aigcs.client.gui.widget.MapNumberField;
 import com.wwwwz.aigcs.client.gui.widget.MapSlider;
@@ -41,6 +42,7 @@ import com.wwwwz.aigcs.core.claim.EntityRule;
 import com.wwwwz.aigcs.core.claim.EntityRuleSet;
 import com.wwwwz.aigcs.core.preload.PreloadRegion;
 import com.wwwwz.aigcs.core.preload.PreloadState;
+import com.wwwwz.aigcs.compat.e2generator.E2GeneratorCompat;
 
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -109,6 +111,9 @@ public final class MapSettingsPanel {
     /** Selection of the waypoint manager / recycle bin lists. */
     private String selectedWaypointId = "";
     private String selectedTrashId = "";
+    /** Page of the waypoint manager / recycle bin lists. */
+    private int waypointPage;
+    private int waypointTrashPage;
     /** Selected player of the chunk claim list. */
     private String selectedClaimOwnerId = "";
     /**
@@ -178,18 +183,24 @@ public final class MapSettingsPanel {
         this.lines.clear();
         this.lockedTooltipKey = null;
         if (this.page == MapSettingsPage.CLAIM_CHUNKS
-                || this.page == MapSettingsPage.CLAIM_ENTITY_RULES) {
-            // Both claim pages are fixed two column layouts: the list takes the
-            // left two thirds of the window, the action buttons the right
-            // third. The list is paginated, the action column scrolls when it
-            // is taller than the window (small GUI scale).
+                || this.page == MapSettingsPage.CLAIM_ENTITY_RULES
+                || this.page == MapSettingsPage.WAYPOINT_MANAGE
+                || this.page == MapSettingsPage.WAYPOINT_TRASH) {
+            // These pages are fixed two column layouts: the list takes the left
+            // two thirds of the window, the action buttons the right third.
+            // The list is paginated, the action column scrolls when it is taller
+            // than the window (small GUI scale).
             this.scrollTop = this.contentTop;
             this.maxScroll = 0.0D;
             this.contentHeight = this.contentBottom - this.scrollTop;
             if (this.page == MapSettingsPage.CLAIM_CHUNKS) {
                 this.buildClaimChunksPage();
-            } else {
+            } else if (this.page == MapSettingsPage.CLAIM_ENTITY_RULES) {
                 this.buildClaimRulesPage();
+            } else if (this.page == MapSettingsPage.WAYPOINT_MANAGE) {
+                this.buildWaypointManagePage();
+            } else {
+                this.buildWaypointTrashPage();
             }
             return;
         }
@@ -224,8 +235,12 @@ public final class MapSettingsPanel {
                 case WORLD_MAP -> this.buildWorldMap(entryWidth);
                 case RADAR -> this.buildRadar(entryWidth);
                 case WAYPOINTS -> this.buildWaypoints(entryWidth);
-                case WAYPOINT_MANAGE -> this.buildWaypointManage(entryWidth);
-                case WAYPOINT_TRASH -> this.buildWaypointTrash(entryWidth);
+                case WAYPOINT_MANAGE -> {
+                    // handled by the fixed two column branch above
+                }
+                case WAYPOINT_TRASH -> {
+                    // handled by the fixed two column branch above
+                }
                 case STRUCTURE_SCAN -> this.buildStructureScan(entryWidth);
                 case CLAIMS -> this.buildClaims(entryWidth);
                 case CLAIM_CHUNKS -> {
@@ -236,6 +251,7 @@ public final class MapSettingsPanel {
                 }
                 case PRELOAD -> this.buildPreload(entryWidth);
                 case OVERLAYS -> this.buildOverlays(entryWidth);
+                case EXPERIMENTAL -> this.buildExperimental(entryWidth);
                 case MINIMAP_HUD -> this.buildMinimapHud(entryWidth);
                 case MINIMAP_LAYOUT -> this.buildMinimapLayout(entryWidth);
                 case COMPASS_LAYOUT -> this.buildCompassLayout(entryWidth);
@@ -382,40 +398,82 @@ public final class MapSettingsPanel {
     }
 
     /**
-     * Third level "waypoint management" page: a selectable list of the current
-     * dimension plus the actions for the selected waypoint.
+     * Third level "waypoint management" page.
+     * <p>
+     * Fixed two column layout like the chunk list: the waypoint list takes the
+     * left two thirds of the window and is paginated, the action buttons of the
+     * selected waypoint and the sync settings sit in the right column.
      */
-    private void buildWaypointManage(int entryWidth) {
-        WaypointStore store = WaypointStore.get();
-        this.section("screen.m4cne.section.waypoint_manage_list");
-        List<WaypointStore.Waypoint> list = this.visibleWaypoints();
-        if (list.isEmpty()) {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_none"));
-        } else {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_select_hint"));
-            for (WaypointStore.Waypoint waypoint : list) {
-                boolean selected = waypoint.id().equals(this.selectedWaypointId);
-                Component tooltip = Component.translatable("screen.m4cne.waypoint.row_tooltip",
-                        Component.translatable(waypoint.category().translationKey()),
-                        waypoint.x(), waypoint.y(), waypoint.z(),
-                        Component.translatable(waypoint.sync() ? "screen.m4cne.state.enabled"
-                                : "screen.m4cne.state.disabled"));
-                this.selectRow(entryWidth, this.waypointRowLabel(waypoint, selected), tooltip, () -> {
-                    this.selectedWaypointId = waypoint.id();
-                    this.screen.requestSidebarRebuild();
-                });
-            }
-        }
+    private void buildWaypointManagePage() {
+        this.addFixedButton(Component.translatable("screen.m4cne.back"), 90, this.contentTop,
+                this::back, "screen.m4cne.back.tooltip");
+        int listX = this.x + 6;
+        int listWidth = Math.max(120, (int) Math.round((this.width - 20) * 2.0D / 3.0D));
+        int rightX = listX + listWidth + 8;
+        int rightWidth = Math.max(80, this.x + this.width - 6 - rightX);
+        int top = this.contentTop + ENTRY_HEIGHT + 8;
 
-        this.section("screen.m4cne.section.waypoint_manage_actions");
-        this.addButton(Component.translatable("screen.m4cne.action.waypoint_new"), entryWidth,
-                () -> this.screen.openWaypointEditorAtPlayer(),
-                "screen.m4cne.action.waypoint_new.tooltip");
+        WaypointStore store = WaypointStore.get();
+        List<WaypointStore.Waypoint> list = this.visibleWaypoints();
+        this.headingAt(listX, top, Component.translatable("screen.m4cne.section.waypoint_manage_list"));
+        top += 15;
+        this.labelAt(listX + 1, top, Component.translatable(list.isEmpty()
+                ? "screen.m4cne.label.waypoint_none"
+                : "screen.m4cne.label.waypoint_select_hint"));
+        top += 13;
+
+        int navY = this.contentBottom - ENTRY_HEIGHT;
+        int pageSize = Math.max(1, (navY - 6 - top) / (ENTRY_HEIGHT + ENTRY_GAP));
+        int pages = Math.max(1, (list.size() + pageSize - 1) / pageSize);
+        int pageIndex = Mth.clamp(this.waypointPage, 0, pages - 1);
+        this.waypointPage = pageIndex;
+        int rowY = top;
+        int start = pageIndex * pageSize;
+        int end = Math.min(list.size(), start + pageSize);
+        for (int index = start; index < end; index++) {
+            WaypointStore.Waypoint waypoint = list.get(index);
+            boolean selected = waypoint.id().equals(this.selectedWaypointId);
+            Component tooltip = Component.translatable("screen.m4cne.waypoint.row_tooltip",
+                    Component.translatable(waypoint.category().translationKey()),
+                    waypoint.x(), waypoint.y(), waypoint.z(),
+                    Component.translatable(waypoint.sync() ? "screen.m4cne.state.enabled"
+                            : "screen.m4cne.state.disabled"));
+            Button row = Button.builder(this.waypointRowLabel(waypoint, selected), ignored -> {
+                this.selectedWaypointId = waypoint.id();
+                this.screen.requestSidebarRebuild();
+            }).bounds(listX, rowY, listWidth, ENTRY_HEIGHT).build();
+            row.setTooltip(Tooltip.create(tooltip));
+            this.screen.addSidebarWidget(row);
+            rowY += ENTRY_HEIGHT + ENTRY_GAP;
+        }
+        this.addButtonAt(Component.translatable("screen.m4cne.claims.chunk.prev"), listX, navY, 70,
+                pageIndex > 0, () -> {
+                    this.waypointPage = Math.max(0, this.waypointPage - 1);
+                    this.screen.requestSidebarRebuild();
+                }, "screen.m4cne.claims.chunk.prev.tooltip");
+        this.addButtonAt(Component.translatable("screen.m4cne.claims.chunk.next"),
+                listX + listWidth - 70, navY, 70, pageIndex + 1 < pages, () -> {
+                    this.waypointPage++;
+                    this.screen.requestSidebarRebuild();
+                }, "screen.m4cne.claims.chunk.next.tooltip");
+        this.labelAt(listX + 78, navY + 6,
+                Component.translatable("screen.m4cne.claims.chunk.page", pageIndex + 1, pages,
+                        list.size()));
+
+        // ------------------------------------------------------ right column
+        int rightStart = this.contentTop - (int) Math.round(this.scroll);
+        int rightY = rightStart;
+        this.headingAt(rightX, rightY, Component.translatable("screen.m4cne.section.waypoint_manage_actions"));
+        rightY += 15;
 
         WaypointStore.Waypoint selected = this.selectedWaypoint();
         boolean hasSelection = selected != null;
-        this.addButton(Component.translatable("screen.m4cne.action.waypoint_delete"), entryWidth,
-                hasSelection, () -> {
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_new"), rightX, rightY,
+                rightWidth, true, () -> this.screen.openWaypointEditorAtPlayer(),
+                "screen.m4cne.action.waypoint_new.tooltip");
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_delete"), rightX, rightY,
+                rightWidth, hasSelection, () -> {
                     WaypointStore.Waypoint target = this.selectedWaypoint();
                     if (target == null) {
                         return;
@@ -427,25 +485,25 @@ public final class MapSettingsPanel {
                             "screen.m4cne.status.waypoint_trashed", target.name()));
                     this.screen.requestSidebarRebuild();
                 }, "screen.m4cne.action.waypoint_delete.tooltip");
-
-        this.addButton(Component.translatable("screen.m4cne.action.waypoint_teleport"), entryWidth,
-                hasSelection, () -> {
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_teleport"), rightX, rightY,
+                rightWidth, hasSelection, () -> {
                     WaypointStore.Waypoint target = this.selectedWaypoint();
                     if (target != null) {
                         this.screen.teleportToWaypoint(target);
                     }
                 }, "screen.m4cne.action.waypoint_teleport.tooltip");
-
-        this.addButton(Component.translatable("screen.m4cne.action.waypoint_edit"), entryWidth,
-                hasSelection, () -> {
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_edit"), rightX, rightY,
+                rightWidth, hasSelection, () -> {
                     WaypointStore.Waypoint target = this.selectedWaypoint();
                     if (target != null) {
                         this.screen.openWaypointEditor(target);
                     }
                 }, "screen.m4cne.action.waypoint_edit.tooltip");
-
-        this.addButton(Component.translatable("screen.m4cne.action.waypoint_sync_selected"), entryWidth,
-                hasSelection, () -> {
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_sync_selected"), rightX,
+                rightY, rightWidth, hasSelection, () -> {
                     WaypointStore.Waypoint target = this.selectedWaypoint();
                     if (target == null) {
                         return;
@@ -456,67 +514,129 @@ public final class MapSettingsPanel {
                                     target.name())
                             : Component.translatable("screen.m4cne.status.waypoint_sync_unavailable"));
                 }, "screen.m4cne.action.waypoint_sync_selected.tooltip");
-
-        this.addButton(Component.translatable("screen.m4cne.action.waypoint_toggle_sync",
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_toggle_sync",
                 Component.translatable(!hasSelection || selected.sync()
                         ? "screen.m4cne.state.enabled"
                         : "screen.m4cne.state.disabled")),
-                entryWidth, hasSelection, () -> {
+                rightX, rightY, rightWidth, hasSelection, () -> {
                     WaypointStore.Waypoint target = this.selectedWaypoint();
                     if (target != null) {
                         store.setSync(target.id(), !target.sync());
                         this.screen.requestSidebarRebuild();
                     }
                 }, "screen.m4cne.action.waypoint_toggle_sync.tooltip");
+        rightY += ENTRY_HEIGHT + 6;
 
-        this.section("screen.m4cne.section.waypoint_sync");
-        this.intField("screen.m4cne.setting.waypoint_sync_interval",
-                ClientConfig.WAYPOINT_SYNC_INTERVAL_SECONDS, 30, 86400);
+        this.headingAt(rightX, rightY, Component.translatable("screen.m4cne.section.waypoint_manager"));
+        rightY += 15;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.waypoint_trash"), rightX, rightY,
+                rightWidth, true, () -> this.open(MapSettingsPage.WAYPOINT_TRASH),
+                "screen.m4cne.action.waypoint_trash.tooltip");
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.structure_scan"), rightX, rightY,
+                rightWidth, true, () -> this.open(MapSettingsPage.STRUCTURE_SCAN),
+                "screen.m4cne.action.structure_scan.tooltip");
+        rightY += ENTRY_HEIGHT + 6;
+
+        this.headingAt(rightX, rightY, Component.translatable("screen.m4cne.section.waypoint_sync"));
+        rightY += 15;
+        this.intFieldAt("screen.m4cne.setting.waypoint_sync_interval",
+                ClientConfig.WAYPOINT_SYNC_INTERVAL_SECONDS, 30, 86400, rightX, rightY, rightWidth);
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
         if (WaypointSyncManager.get().isRunning()) {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_sync_active"));
+            this.labelAt(rightX, rightY, Component.translatable("screen.m4cne.label.waypoint_sync_active"));
         } else {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_sync_status",
+            this.labelAt(rightX, rightY, Component.translatable("screen.m4cne.label.waypoint_sync_status",
                     WaypointSyncManager.get().secondsUntilNextSync()));
         }
-        this.label(Component.translatable("screen.m4cne.label.waypoint_sync_hint"));
+        rightY += 13;
+        this.labelAt(rightX, rightY, Component.translatable("screen.m4cne.label.waypoint_sync_hint"));
+        rightY += 13;
+
+        this.labelAt(listX, this.contentBottom - 13,
+                Component.translatable("screen.m4cne.label.waypoint_count", store.count()).copy()
+                        .append("   ")
+                        .append(Component.translatable("screen.m4cne.label.waypoint_trash_count",
+                                store.trashCount())));
+        this.finishFixedPage(rightStart, rightY);
     }
 
     /**
-     * Third level recycle bin page. Deleted waypoints keep their countdown and
-     * are purged automatically once the timer elapses.
+     * Third level recycle bin page, also a fixed two column list page. Deleted
+     * waypoints keep their countdown and are purged automatically once the timer
+     * elapses.
      */
-    private void buildWaypointTrash(int entryWidth) {
-        WaypointStore store = WaypointStore.get();
-        this.section("screen.m4cne.section.waypoint_trash_list");
-        List<WaypointStore.TrashEntry> entries = store.trash();
-        if (entries.isEmpty()) {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_trash_empty"));
-        } else {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_select_hint"));
-            for (WaypointStore.TrashEntry entry : entries) {
-                WaypointStore.Waypoint waypoint = entry.waypoint();
-                boolean selected = waypoint.id().equals(this.selectedTrashId);
-                long remaining = store.trashRemainingSeconds(entry);
-                Component label = Component.empty()
-                        .append(Component.literal(selected ? "\u25B6 " : "\u25CB "))
-                        .append(Component.literal(waypoint.name())
-                                .withStyle(style -> style.withColor(waypoint.color())))
-                        .append(Component.literal(" "))
-                        .append(Component.translatable("screen.m4cne.waypoint.trash_remaining", remaining)
-                                .withStyle(ChatFormatting.GRAY));
-                Component tooltip = Component.translatable("screen.m4cne.waypoint.trash_tooltip",
-                        waypoint.x(), waypoint.y(), waypoint.z(), remaining);
-                this.selectRow(entryWidth, label, tooltip, () -> {
-                    this.selectedTrashId = waypoint.id();
-                    this.screen.requestSidebarRebuild();
-                });
-            }
-        }
+    private void buildWaypointTrashPage() {
+        this.addFixedButton(Component.translatable("screen.m4cne.back"), 90, this.contentTop,
+                this::back, "screen.m4cne.back.tooltip");
+        int listX = this.x + 6;
+        int listWidth = Math.max(120, (int) Math.round((this.width - 20) * 2.0D / 3.0D));
+        int rightX = listX + listWidth + 8;
+        int rightWidth = Math.max(80, this.x + this.width - 6 - rightX);
+        int top = this.contentTop + ENTRY_HEIGHT + 8;
 
-        this.section("screen.m4cne.section.waypoint_trash_actions");
+        WaypointStore store = WaypointStore.get();
+        List<WaypointStore.TrashEntry> entries = store.trash();
+        this.headingAt(listX, top, Component.translatable("screen.m4cne.section.waypoint_trash_list"));
+        top += 15;
+        this.labelAt(listX + 1, top, Component.translatable(entries.isEmpty()
+                ? "screen.m4cne.label.waypoint_trash_empty"
+                : "screen.m4cne.label.waypoint_select_hint"));
+        top += 13;
+
+        int navY = this.contentBottom - ENTRY_HEIGHT;
+        int pageSize = Math.max(1, (navY - 6 - top) / (ENTRY_HEIGHT + ENTRY_GAP));
+        int pages = Math.max(1, (entries.size() + pageSize - 1) / pageSize);
+        int pageIndex = Mth.clamp(this.waypointTrashPage, 0, pages - 1);
+        this.waypointTrashPage = pageIndex;
+        int rowY = top;
+        int start = pageIndex * pageSize;
+        int end = Math.min(entries.size(), start + pageSize);
+        for (int index = start; index < end; index++) {
+            WaypointStore.TrashEntry entry = entries.get(index);
+            WaypointStore.Waypoint waypoint = entry.waypoint();
+            boolean selected = waypoint.id().equals(this.selectedTrashId);
+            long remaining = store.trashRemainingSeconds(entry);
+            Component label = Component.empty()
+                    .append(Component.literal(selected ? "\u25B6 " : "\u25CB "))
+                    .append(Component.literal(waypoint.name())
+                            .withStyle(style -> style.withColor(waypoint.color())))
+                    .append(Component.literal(" "))
+                    .append(Component.translatable("screen.m4cne.waypoint.trash_remaining", remaining)
+                            .withStyle(ChatFormatting.GRAY));
+            Component tooltip = Component.translatable("screen.m4cne.waypoint.trash_tooltip",
+                    waypoint.x(), waypoint.y(), waypoint.z(), remaining);
+            Button row = Button.builder(label, ignored -> {
+                this.selectedTrashId = waypoint.id();
+                this.screen.requestSidebarRebuild();
+            }).bounds(listX, rowY, listWidth, ENTRY_HEIGHT).build();
+            row.setTooltip(Tooltip.create(tooltip));
+            this.screen.addSidebarWidget(row);
+            rowY += ENTRY_HEIGHT + ENTRY_GAP;
+        }
+        this.addButtonAt(Component.translatable("screen.m4cne.claims.chunk.prev"), listX, navY, 70,
+                pageIndex > 0, () -> {
+                    this.waypointTrashPage = Math.max(0, this.waypointTrashPage - 1);
+                    this.screen.requestSidebarRebuild();
+                }, "screen.m4cne.claims.chunk.prev.tooltip");
+        this.addButtonAt(Component.translatable("screen.m4cne.claims.chunk.next"),
+                listX + listWidth - 70, navY, 70, pageIndex + 1 < pages, () -> {
+                    this.waypointTrashPage++;
+                    this.screen.requestSidebarRebuild();
+                }, "screen.m4cne.claims.chunk.next.tooltip");
+        this.labelAt(listX + 78, navY + 6,
+                Component.translatable("screen.m4cne.claims.chunk.page", pageIndex + 1, pages,
+                        entries.size()));
+
+        // ------------------------------------------------------ right column
+        int rightStart = this.contentTop - (int) Math.round(this.scroll);
+        int rightY = rightStart;
+        this.headingAt(rightX, rightY, Component.translatable("screen.m4cne.section.waypoint_trash_actions"));
+        rightY += 15;
         boolean hasSelection = this.selectedTrashEntry() != null;
-        this.addButton(Component.translatable("screen.m4cne.action.trash_restore"), entryWidth,
-                hasSelection, () -> {
+        this.addButtonAt(Component.translatable("screen.m4cne.action.trash_restore"), rightX, rightY,
+                rightWidth, hasSelection, () -> {
                     WaypointStore.TrashEntry target = this.selectedTrashEntry();
                     if (target == null) {
                         return;
@@ -528,9 +648,9 @@ public final class MapSettingsPanel {
                             "screen.m4cne.status.waypoint_restored", target.waypoint().name()));
                     this.screen.requestSidebarRebuild();
                 }, "screen.m4cne.action.trash_restore.tooltip");
-
-        this.addButton(Component.translatable("screen.m4cne.action.trash_purge"), entryWidth,
-                hasSelection, () -> {
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.trash_purge"), rightX, rightY,
+                rightWidth, hasSelection, () -> {
                     WaypointStore.TrashEntry target = this.selectedTrashEntry();
                     if (target == null) {
                         return;
@@ -541,23 +661,32 @@ public final class MapSettingsPanel {
                             "screen.m4cne.status.waypoint_purged"));
                     this.screen.requestSidebarRebuild();
                 }, "screen.m4cne.action.trash_purge.tooltip");
-
-        this.addButton(Component.translatable("screen.m4cne.action.trash_clear"), entryWidth,
-                !entries.isEmpty(), () -> {
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.addButtonAt(Component.translatable("screen.m4cne.action.trash_clear"), rightX, rightY,
+                rightWidth, !entries.isEmpty(), () -> {
                     int removed = store.clearTrash();
                     this.selectedTrashId = "";
                     this.screen.showStatus(Component.translatable(
                             "screen.m4cne.status.waypoint_trash_cleared", removed));
                     this.screen.requestSidebarRebuild();
                 }, "screen.m4cne.action.trash_clear.tooltip");
+        rightY += ENTRY_HEIGHT + 6;
 
-        this.section("screen.m4cne.section.waypoint_trash_timer");
-        this.intField("screen.m4cne.setting.waypoint_trash_auto_clear",
-                ClientConfig.WAYPOINT_TRASH_AUTO_CLEAR_SECONDS, 10, 86400);
-        this.label(Component.translatable("screen.m4cne.label.waypoint_trash_note"));
+        this.headingAt(rightX, rightY, Component.translatable("screen.m4cne.section.waypoint_trash_timer"));
+        rightY += 15;
+        this.intFieldAt("screen.m4cne.setting.waypoint_trash_auto_clear",
+                ClientConfig.WAYPOINT_TRASH_AUTO_CLEAR_SECONDS, 10, 86400, rightX, rightY, rightWidth);
+        rightY += ENTRY_HEIGHT + ENTRY_GAP;
+        this.labelAt(rightX, rightY, Component.translatable("screen.m4cne.label.waypoint_trash_note"));
+        rightY += 13;
         if (entries.isEmpty()) {
-            this.label(Component.translatable("screen.m4cne.label.waypoint_trash_paused"));
+            this.labelAt(rightX, rightY, Component.translatable("screen.m4cne.label.waypoint_trash_paused"));
+            rightY += 13;
         }
+
+        this.labelAt(listX, this.contentBottom - 13,
+                Component.translatable("screen.m4cne.label.waypoint_trash_count", store.trashCount()));
+        this.finishFixedPage(rightStart, rightY);
     }
 
     /**
@@ -2082,6 +2211,73 @@ public final class MapSettingsPanel {
         this.queryResultLines();
     }
 
+    /**
+     * Second level "experimental settings" page: the spherical world map and its
+     * planet information overlay layers. The options need AIGC`s Equal Earth
+     * Generator, so the page explains what is missing instead of hiding the
+     * whole menu entry.
+     */
+    private void buildExperimental(int entryWidth) {
+        E2GeneratorCompat.Geography geography = E2GeneratorCompat.geography(Minecraft.getInstance().level);
+        this.section("screen.m4cne.section.globe");
+        if (!E2GeneratorCompat.present()) {
+            this.label(Component.translatable("screen.m4cne.experimental.missing_mod"));
+        } else if (geography == null) {
+            this.label(Component.translatable("screen.m4cne.experimental.not_spherical"));
+        }
+        // The sphere and its layers need the planet data of the other mod, so
+        // the whole section is locked with the reason as tooltip when the API
+        // is not available for the current world.
+        this.lockedTooltipKey = !E2GeneratorCompat.present() ? "screen.m4cne.experimental.missing_mod"
+                : (geography == null ? "screen.m4cne.experimental.not_spherical" : null);
+        this.toggle("screen.m4cne.setting.globe_enabled", ClientConfig.GLOBE_ENABLED, () -> {
+            if (ClientConfig.GLOBE_ENABLED.getAsBoolean()) {
+                // Enabling the sphere resets the projection to Equal Earth, the
+                // default that matches AIGC`s Equal Earth Generator.
+                ClientConfig.GLOBE_PROJECTION.set(GlobeProjection.EQUAL_EARTH);
+                this.screen.resetGlobeCamera();
+            }
+        });
+        this.valueButton("screen.m4cne.setting.globe_projection", entryWidth,
+                () -> Component.translatable(ClientConfig.GLOBE_PROJECTION.get().translationKey()),
+                () -> ClientConfig.GLOBE_PROJECTION.set(ClientConfig.GLOBE_PROJECTION.get().next()));
+        this.intField("screen.m4cne.setting.globe_texture_width", ClientConfig.GLOBE_TEXTURE_WIDTH, 256, 4096);
+        this.intField("screen.m4cne.setting.globe_texture_refresh", ClientConfig.GLOBE_TEXTURE_REFRESH_MS, 250,
+                30000);
+        this.doubleSlider("screen.m4cne.setting.globe_render_scale", ClientConfig.GLOBE_RENDER_SCALE,
+                0.25D, 1.0D, 0.05D, MapSettingsPanel::percent);
+        this.intField("screen.m4cne.setting.globe_rebuild_interval", ClientConfig.GLOBE_REBUILD_INTERVAL_MS, 16,
+                1000);
+
+        this.section("screen.m4cne.section.globe_overlays");
+        this.toggle("screen.m4cne.setting.globe_overlay_prime_meridian",
+                ClientConfig.GLOBE_OVERLAY_PRIME_MERIDIAN);
+        this.toggle("screen.m4cne.setting.globe_overlay_equator", ClientConfig.GLOBE_OVERLAY_EQUATOR);
+        this.toggle("screen.m4cne.setting.globe_overlay_poles", ClientConfig.GLOBE_OVERLAY_POLES);
+        this.doubleSlider("screen.m4cne.setting.globe_overlay_opacity", ClientConfig.GLOBE_OVERLAY_OPACITY,
+                0.0D, 1.0D, 0.05D, MapSettingsPanel::percent);
+        this.lockedTooltipKey = null;
+
+        if (geography != null) {
+            this.section("screen.m4cne.section.planet_info");
+            this.label(Component.translatable("screen.m4cne.globe.info.radius",
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.radiusBlocks()),
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.radiusChunks())));
+            this.label(Component.translatable("screen.m4cne.globe.info.circumference",
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.circumference())));
+            this.label(Component.translatable("screen.m4cne.globe.info.meridian",
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.halfMeridian() * 2.0D)));
+            this.label(Component.translatable("screen.m4cne.globe.info.prime_meridian",
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.primeMeridianX())));
+            this.label(Component.translatable("screen.m4cne.globe.info.equator",
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.equatorZ())));
+            this.label(Component.translatable("screen.m4cne.globe.info.poles",
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.southPoleZ()),
+                    String.format(java.util.Locale.ROOT, "%,.0f", geography.northPoleZ())));
+            this.label(Component.translatable("screen.m4cne.globe.info.hint"));
+        }
+    }
+
     private void buildMinimapHud(int entryWidth) {
         this.section("screen.m4cne.section.hud_widget");
         this.toggle("screen.m4cne.setting.minimap_enabled", ClientConfig.MINIMAP_ENABLED);
@@ -2340,11 +2536,20 @@ public final class MapSettingsPanel {
     }
 
     private void toggle(String labelKey, ModConfigSpec.BooleanValue value) {
+        this.toggle(labelKey, value, NO_MAP_CHANGE);
+    }
+
+    /** Toggle button with an extra callback that runs after the value changed. */
+    private void toggle(String labelKey, ModConfigSpec.BooleanValue value, Runnable changed) {
         int widgetY = this.cursor;
         if (this.isVisible(widgetY, ENTRY_HEIGHT)) {
             MapToggleButton button = new MapToggleButton(
                     this.x + 6, widgetY, this.width - 12, ENTRY_HEIGHT,
-                    Component.translatable(labelKey), value::get, value::set, this.screen::markMapDirty);
+                    Component.translatable(labelKey), value::get, value::set,
+                    () -> {
+                        this.screen.markMapDirty();
+                        changed.run();
+                    });
             this.applyLock(button, labelKey + ".tooltip");
             this.screen.addSidebarWidget(button);
         }
@@ -2403,6 +2608,27 @@ public final class MapSettingsPanel {
             this.screen.addSidebarWidget(field);
         }
         this.cursor += ENTRY_HEIGHT + ENTRY_GAP;
+    }
+
+    /**
+     * Integer setting with an explicit position, used by the fixed two column
+     * pages (the widget width follows the right action column).
+     */
+    private void intFieldAt(String labelKey, ModConfigSpec.IntValue value, int minimum, int maximum,
+            int widgetX, int widgetY, int widgetWidth) {
+        if (!this.isVisible(widgetY, ENTRY_HEIGHT)) {
+            return;
+        }
+        MapNumberField field = new MapNumberField(widgetX, widgetY, widgetWidth, ENTRY_HEIGHT,
+                Component.translatable(labelKey), minimum, maximum, value.get(), value::set,
+                this.screen::markMapDirty);
+        if (this.lockedTooltipKey != null) {
+            field.active = false;
+            tip(field, this.lockedTooltipKey);
+        } else {
+            tip(field, labelKey + ".tooltip", "screen.m4cne.input.enter_confirm");
+        }
+        this.screen.addSidebarWidget(field);
     }
 
     /** Applies the permission lock of the current page to one widget. */

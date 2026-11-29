@@ -13,6 +13,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.wwwwz.aigcs.AIGCsM4CnE;
 import com.wwwwz.aigcs.client.ClientConfig;
+import com.wwwwz.aigcs.client.globe.GlobeProjection;
 import com.wwwwz.aigcs.client.hud.HudCorner;
 import com.wwwwz.aigcs.client.hud.HudMode;
 import com.wwwwz.aigcs.client.hud.HudRenderLayer;
@@ -107,6 +108,16 @@ public final class MapPresetStore {
             bool("overlay.oreVeins", ClientConfig.OVERLAY_ORE_VEINS),
             bool("overlay.queryHighlight", ClientConfig.OVERLAY_QUERY_HIGHLIGHT),
             integer("overlay.oreScanBudget", ClientConfig.OVERLAY_ORE_SCAN_BUDGET),
+            bool("globe.enabled", ClientConfig.GLOBE_ENABLED),
+            enumeration("globe.projection", ClientConfig.GLOBE_PROJECTION, GlobeProjection.class),
+            integer("globe.textureWidth", ClientConfig.GLOBE_TEXTURE_WIDTH),
+            integer("globe.textureRefreshMs", ClientConfig.GLOBE_TEXTURE_REFRESH_MS),
+            decimal("globe.renderScale", ClientConfig.GLOBE_RENDER_SCALE),
+            integer("globe.rebuildIntervalMs", ClientConfig.GLOBE_REBUILD_INTERVAL_MS),
+            bool("globe.overlayPrimeMeridian", ClientConfig.GLOBE_OVERLAY_PRIME_MERIDIAN),
+            bool("globe.overlayEquator", ClientConfig.GLOBE_OVERLAY_EQUATOR),
+            bool("globe.overlayPoles", ClientConfig.GLOBE_OVERLAY_POLES),
+            decimal("globe.overlayOpacity", ClientConfig.GLOBE_OVERLAY_OPACITY),
             bool("minimap.enabled", ClientConfig.MINIMAP_ENABLED),
             enumeration("minimap.mode", ClientConfig.MINIMAP_MODE, HudMode.class),
             enumeration("minimap.corner", ClientConfig.MINIMAP_CORNER, HudCorner.class),

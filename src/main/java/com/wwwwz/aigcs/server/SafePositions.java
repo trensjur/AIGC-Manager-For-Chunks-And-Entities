@@ -27,9 +27,50 @@ public final class SafePositions {
      * makes sure it is standable. Used for structure waypoints.
      */
     public static int surfaceY(ServerLevel level, int blockX, int blockZ) {
+        loadChunk(level, blockX, blockZ);
         int surface = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, blockX, blockZ);
         int resolved = resolve(level, blockX, blockZ, surface, true);
         return resolved != Integer.MIN_VALUE ? resolved : surface;
+    }
+
+    /**
+     * Finds the highest standable feet position of a column by scanning from the
+     * top of the world downwards.
+     * <p>
+     * Map teleports can target coordinates far outside the loaded area. The
+     * destination chunk is force loaded first (so the block states are real
+     * instead of "void air"), then every Y is tested from the build height down
+     * until the first surface with free feet / head and a solid or fluid floor is
+     * found. This is the most reliable "teleport me onto the surface" rule.
+     *
+     * @return the surface feet Y or {@link Integer#MIN_VALUE} when nothing was
+     *         found
+     */
+    public static int surfaceFromTop(ServerLevel level, int blockX, int blockZ) {
+        loadChunk(level, blockX, blockZ);
+        int minY = level.getMinBuildHeight() + 1;
+        int maxY = level.getMaxBuildHeight() - 2;
+        for (int y = maxY; y >= minY; y--) {
+            if (standable(level, blockX, y, blockZ)) {
+                return y;
+            }
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    /**
+     * Loads (and if necessary generates) the chunk of the given column. Map
+     * teleports may point anywhere on the planet, and an unloaded chunk would
+     * read as void air, which is why distant teleports used to fail with "no
+     * standable block".
+     */
+    public static void loadChunk(ServerLevel level, int blockX, int blockZ) {
+        try {
+            level.getChunk(blockX >> 4, blockZ >> 4);
+        } catch (RuntimeException exception) {
+            // Never let a failed load abort the caller; resolve() then simply
+            // reports that no safe position was found.
+        }
     }
 
     /**
@@ -54,6 +95,7 @@ public final class SafePositions {
      */
     public static int resolve(ServerLevel level, int blockX, int blockZ, int preferredY,
             boolean surfaceOnly, int verticalSearch) {
+        loadChunk(level, blockX, blockZ);
         int minY = level.getMinBuildHeight() + 1;
         int maxY = level.getMaxBuildHeight() - 2;
         if (maxY < minY) {

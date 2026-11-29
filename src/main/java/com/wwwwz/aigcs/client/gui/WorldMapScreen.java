@@ -15,6 +15,8 @@ import com.wwwwz.aigcs.client.claim.ClaimStore;
 import com.wwwwz.aigcs.client.claim.ClaimSyncManager;
 import com.wwwwz.aigcs.client.chunk.ChunkQueryService;
 import com.wwwwz.aigcs.client.entity.ClientEntityMarkerCache;
+import com.wwwwz.aigcs.client.globe.GlobeCamera;
+import com.wwwwz.aigcs.client.globe.GlobeMapRenderer;
 import com.wwwwz.aigcs.client.gui.widget.MapNumberField;
 import com.wwwwz.aigcs.client.hud.HudMode;
 import com.wwwwz.aigcs.client.map.CaveTileCache;
@@ -32,6 +34,7 @@ import com.wwwwz.aigcs.client.preload.PreloadController;
 import com.wwwwz.aigcs.client.preload.PreloadMarkerStore;
 import com.wwwwz.aigcs.core.ChunkTile;
 import com.wwwwz.aigcs.network.TeleportRequestPayload;
+import com.wwwwz.aigcs.compat.e2generator.E2GeneratorCompat;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.Minecraft;
@@ -77,6 +80,8 @@ public final class WorldMapScreen extends Screen {
 
     private final MapCamera camera = new MapCamera();
     private final MapTextureRenderer mapTexture = new MapTextureRenderer();
+    private final GlobeCamera globeCamera = new GlobeCamera();
+    private final GlobeMapRenderer globeMap = new GlobeMapRenderer();
     private final MapOverlayRenderer overlays = new MapOverlayRenderer();
     private final PreloadOverlay preloadOverlay = new PreloadOverlay();
     private final MapContextMenu contextMenu = new MapContextMenu();
@@ -187,7 +192,7 @@ public final class WorldMapScreen extends Screen {
             this.mapTexture.markDirty();
         }
 
-        if (layer == MapLayer.CAVE && !this.settingsPanel.hidesMap()
+        if (layer == MapLayer.CAVE && !this.settingsPanel.hidesMap() && !this.globeActive(level)
                 && this.mapTexture.prefetchCave(level, dimension, this.camera, this.viewport.width(),
                         this.viewport.height(), sliceY, 6)) {
             this.overlays.update(dimension, this.camera, this.viewport);
@@ -338,6 +343,22 @@ public final class WorldMapScreen extends Screen {
             } else if (this.settingsPanel.hidesMap()) {
                 // The waypoint / recycle bin lists replace the map rendering
                 // completely, so the canvas stays empty behind the wide panel.
+            } else if (this.globeActive(level)) {
+                // Spherical world map: the planet is rasterised into one texture
+                // and its centre always sits in the middle of the canvas.
+                graphics.enableScissor(this.viewport.x(), this.viewport.y(),
+                        this.viewport.x() + this.viewport.width(), this.viewport.y() + this.viewport.height());
+                this.globeMap.render(graphics, level, dimension, this.viewport, this.globeCamera, player,
+                        this.mapTexture);
+                this.drawDayNightDim(graphics, level);
+                graphics.disableScissor();
+                // Waypoints, entities and the chunk information of the sphere are
+                // drawn inside render(); the hover tooltip needs the cursor and is
+                // therefore drawn here (outside the scissor).
+                if (!this.dragging) {
+                    this.globeMap.drawHoverInfo(graphics, level, dimension, this.viewport, this.globeCamera,
+                            mouseX, mouseY);
+                }
             } else {
                 this.overlays.update(dimension, this.camera, this.viewport);
 
@@ -526,6 +547,19 @@ public final class WorldMapScreen extends Screen {
                 return false;
             }
             if (button == 0) {
+                if (this.globeActive(Minecraft.getInstance().level)) {
+                    // Clicking an entity icon selects it; everywhere else the
+                    // left button rotates the planet.
+                    if (this.globeMap.pickEntity(Minecraft.getInstance().level, this.viewport,
+                            this.globeCamera, mouseX, mouseY)) {
+                        this.dragging = false;
+                        return true;
+                    }
+                    this.dragging = true;
+                    this.lastMouseX = mouseX;
+                    this.lastMouseY = mouseY;
+                    return true;
+                }
                 // Left clicking a radar entity selects it instead of panning.
                 if (this.overlays.pickEntity(this.camera, this.viewport, mouseX, mouseY)) {
                     this.dragging = false;
@@ -567,11 +601,14 @@ public final class WorldMapScreen extends Screen {
         if (dimension == null) {
             return;
         }
+        ClientLevel level = Minecraft.getInstance().level;
+        boolean globe = this.globeActive(level);
+        double[] picked = this.pickMapPoint(mouseX, mouseY);
         List<MapContextMenu.Entry> entries = new ArrayList<>();
         // Right clicking a selected area opens the quick settings of the chunk
         // claim management page.
         int selectionSize = this.claimSelection.size();
-        if (selectionSize > 0) {
+        if (!globe && selectionSize > 0) {
             entries.add(new MapContextMenu.Entry(
                     Component.translatable("screen.m4cne.context.claim_selection", selectionSize),
                     this::claimSelectedChunks));
@@ -588,9 +625,11 @@ public final class WorldMapScreen extends Screen {
                     Component.translatable("screen.m4cne.context.clear_selection"),
                     this::clearClaimSelection));
         }
-        int hoveredChunkX = Mth.floor(this.viewport.screenToWorldX(this.camera, mouseX)) >> 4;
-        int hoveredChunkZ = Mth.floor(this.viewport.screenToWorldZ(this.camera, mouseY)) >> 4;
-        ClaimStore.Ref claimed = ClaimStore.get().refAt(dimension.toString(), hoveredChunkX, hoveredChunkZ);
+        int hoveredChunkX = picked != null ? Mth.floor(picked[0]) >> 4 : Integer.MIN_VALUE;
+        int hoveredChunkZ = picked != null ? Mth.floor(picked[1]) >> 4 : Integer.MIN_VALUE;
+        ClaimStore.Ref claimed = picked != null
+                ? ClaimStore.get().refAt(dimension.toString(), hoveredChunkX, hoveredChunkZ)
+                : null;
         if (claimed != null) {
             entries.add(new MapContextMenu.Entry(
                     Component.translatable("screen.m4cne.context.claim_info", claimed.owner().name(),
@@ -600,9 +639,11 @@ public final class WorldMapScreen extends Screen {
                     null, false));
         }
         // Right clicking a waypoint marker offers its teleport and recycle bin
-        // actions.
-        WaypointStore.Waypoint waypoint = this.overlays.pickWaypoint(this.camera, this.viewport, mouseX,
-                mouseY, dimension);
+        // actions. The sphere picks the marker through the same projection that
+        // draws it, the flat map through the camera.
+        WaypointStore.Waypoint waypoint = globe
+                ? this.globeMap.pickWaypoint(level, this.viewport, this.globeCamera, mouseX, mouseY, dimension)
+                : this.overlays.pickWaypoint(this.camera, this.viewport, mouseX, mouseY, dimension);
         if (waypoint != null) {
             entries.add(new MapContextMenu.Entry(
                     Component.translatable("screen.m4cne.context.waypoint_teleport"),
@@ -613,8 +654,9 @@ public final class WorldMapScreen extends Screen {
         }
         // Right clicking a player icon offers the highlight toggles plus the
         // teleport to that player.
-        ClientEntityMarkerCache.Marker player = this.overlays.pickPlayer(this.camera, this.viewport, mouseX,
-                mouseY);
+        ClientEntityMarkerCache.Marker player = globe
+                ? this.globeMap.pickPlayer(level, this.viewport, this.globeCamera, mouseX, mouseY)
+                : this.overlays.pickPlayer(this.camera, this.viewport, mouseX, mouseY);
         if (player != null) {
             boolean highlighted = HighlightedPlayers.isHighlighted(player.id());
             entries.add(new MapContextMenu.Entry(
@@ -629,8 +671,8 @@ public final class WorldMapScreen extends Screen {
         // grant the permission, so the reason is obvious instead of the menu
         // simply missing its entries.
         boolean preloadUsable = PreloadController.get().canControlPreload();
-        PreloadMarkerStore.Marker marker = this.preloadOverlay.pickMarker(this.camera, this.viewport, dimension,
-                mouseX, mouseY);
+        PreloadMarkerStore.Marker marker = globe ? null
+                : this.preloadOverlay.pickMarker(this.camera, this.viewport, dimension, mouseX, mouseY);
         if (marker != null) {
             entries.add(new MapContextMenu.Entry(
                     Component.translatable("screen.m4cne.context.preload_use"),
@@ -641,7 +683,7 @@ public final class WorldMapScreen extends Screen {
         } else {
             entries.add(new MapContextMenu.Entry(
                     Component.translatable("screen.m4cne.context.preload_mark"),
-                    () -> this.addPreloadMarkerAtScreen(mouseX, mouseY), preloadUsable));
+                    () -> this.addPreloadMarkerAtScreen(mouseX, mouseY), preloadUsable && picked != null));
         }
         if (!preloadUsable) {
             entries.add(new MapContextMenu.Entry(
@@ -649,10 +691,10 @@ public final class WorldMapScreen extends Screen {
         }
         entries.add(new MapContextMenu.Entry(
                 Component.translatable("screen.m4cne.context.quick_teleport"),
-                () -> this.quickTeleportAtScreen(mouseX, mouseY)));
+                () -> this.quickTeleportAtScreen(mouseX, mouseY), picked != null));
         entries.add(new MapContextMenu.Entry(
                 Component.translatable("screen.m4cne.context.waypoint_new_here"),
-                () -> this.openWaypointEditorAtScreen(mouseX, mouseY)));
+                () -> this.openWaypointEditorAtScreen(mouseX, mouseY), picked != null));
         this.contextMenu.open(mouseX, mouseY, entries, this.viewport);
     }
 
@@ -671,8 +713,13 @@ public final class WorldMapScreen extends Screen {
             double deltaY = mouseY - this.lastMouseY;
             this.lastMouseX = mouseX;
             this.lastMouseY = mouseY;
-            this.camera.panPixels(deltaX, deltaY);
-            this.mapTexture.markDirty();
+            if (this.globeActive(Minecraft.getInstance().level)) {
+                this.globeCamera.rotate(deltaX, deltaY);
+                this.globeMap.markDirty();
+            } else {
+                this.camera.panPixels(deltaX, deltaY);
+                this.mapTexture.markDirty();
+            }
             return true;
         }
         return super.mouseDragged(mouseX, mouseY, button, dragX, dragY);
@@ -724,11 +771,18 @@ public final class WorldMapScreen extends Screen {
             if (this.isLayoutPreviewPage()) {
                 return false;
             }
+            double direction = ClientConfig.MAP_INVERT_WHEEL_ZOOM.getAsBoolean() ? -scrollY : scrollY;
+            if (this.globeActive(Minecraft.getInstance().level)) {
+                // Zooming keeps the sphere centre where it is; the minimum zoom
+                // is the fully zoomed out planet fit.
+                this.globeCamera.zoomBy(direction);
+                this.globeMap.markDirty();
+                return true;
+            }
             double anchorWorldX = this.viewport.screenToWorldX(this.camera, mouseX);
             double anchorWorldZ = this.viewport.screenToWorldZ(this.camera, mouseY);
             // Wheel up reports a positive delta and zooms in; the optional
             // inversion flips that for players used to the opposite scheme.
-            double direction = ClientConfig.MAP_INVERT_WHEEL_ZOOM.getAsBoolean() ? -scrollY : scrollY;
             this.camera.zoomAt(direction, anchorWorldX, anchorWorldZ,
                     mouseX - this.viewport.centerX(), mouseY - this.viewport.centerY());
             this.mapTexture.markDirty();
@@ -771,6 +825,8 @@ public final class WorldMapScreen extends Screen {
             if (minecraft.player != null) {
                 this.camera.centerOn(minecraft.player.getX(), minecraft.player.getZ());
                 this.camera.resetZoom();
+                this.globeCamera.reset();
+                this.globeMap.markDirty();
                 this.mapTexture.markDirty();
             }
             return true;
@@ -791,6 +847,8 @@ public final class WorldMapScreen extends Screen {
         this.contextMenu.close();
         PreloadController.get().setScreenOpen(false);
         this.mapTexture.close();
+        this.globeMap.close();
+        this.globeMap.clearSelection();
         CaveTileCache.get().clear();
         super.removed();
     }
@@ -822,6 +880,7 @@ public final class WorldMapScreen extends Screen {
     public void markMapDirty() {
         ChunkColorCache.get().bumpStyle();
         this.mapTexture.markDirty();
+        this.globeMap.markDirty();
     }
 
     public int sampledChunkCount() {
@@ -885,8 +944,12 @@ public final class WorldMapScreen extends Screen {
     }
 
     private void openWaypointEditorAtScreen(double mouseX, double mouseY) {
-        int x = Mth.floor(this.viewport.screenToWorldX(this.camera, mouseX));
-        int z = Mth.floor(this.viewport.screenToWorldZ(this.camera, mouseY));
+        double[] picked = this.pickMapPoint(mouseX, mouseY);
+        if (picked == null) {
+            return;
+        }
+        int x = Mth.floor(picked[0]);
+        int z = Mth.floor(picked[1]);
         this.openWaypointEditor(x, this.targetHeightAt(x, z), z);
     }
 
@@ -909,8 +972,20 @@ public final class WorldMapScreen extends Screen {
             this.showStatus(Component.translatable("screen.m4cne.status.teleport_wrong_dimension"));
             return;
         }
-        this.teleportTo(dimension, waypoint.x() + 0.5D, waypoint.y(), waypoint.z() + 0.5D, false,
+        // A waypoint created from the globe may carry a placeholder Y (the
+        // client cannot know the terrain height of an unrecorded chunk). In that
+        // case let the server resolve the surface instead of teleporting to a
+        // guessed Y below the terrain.
+        boolean surface = !this.hasRecordedColumn(dimension, Mth.floor(waypoint.x()),
+                Mth.floor(waypoint.z()));
+        this.teleportTo(dimension, waypoint.x() + 0.5D, waypoint.y(), waypoint.z() + 0.5D, surface,
                 Component.translatable("screen.m4cne.status.teleport_waypoint", waypoint.name()));
+    }
+
+    /** @return {@code true} when the map cache knows the surface of this column */
+    private boolean hasRecordedColumn(ResourceLocation dimension, int blockX, int blockZ) {
+        ClientChunkStore.Entry entry = ClientChunkStore.get().get(dimension, blockX >> 4, blockZ >> 4);
+        return entry != null && entry.tile().heights[ChunkTile.index(blockX & 15, blockZ & 15)] != Short.MIN_VALUE;
     }
 
     /** Teleports the player to a picked player marker. */
@@ -932,10 +1007,17 @@ public final class WorldMapScreen extends Screen {
         }
         ClientLevel level = Minecraft.getInstance().level;
         LocalPlayer player = Minecraft.getInstance().player;
-        boolean surface = level == null || player == null
+        // The sphere always shows the surface layer, so a globe teleport must
+        // always resolve the surface too (otherwise the cave slice Y of the
+        // player would be used and the player ended up below the terrain).
+        boolean surface = level == null || player == null || this.globeActive(level)
                 || this.effectiveLayer(level, player) == MapLayer.SURFACE;
-        int x = Mth.floor(this.viewport.screenToWorldX(this.camera, mouseX));
-        int z = Mth.floor(this.viewport.screenToWorldZ(this.camera, mouseY));
+        double[] picked = this.pickMapPoint(mouseX, mouseY);
+        if (picked == null) {
+            return;
+        }
+        int x = Mth.floor(picked[0]);
+        int z = Mth.floor(picked[1]);
         this.teleportTo(dimension, x + 0.5D, this.targetHeightAt(x, z), z + 0.5D, surface,
                 Component.translatable("screen.m4cne.status.teleporting"));
     }
@@ -1053,7 +1135,7 @@ public final class WorldMapScreen extends Screen {
         Minecraft minecraft = Minecraft.getInstance();
         ClientLevel level = minecraft.level;
         LocalPlayer player = minecraft.player;
-        if (level == null || player == null) {
+        if (!this.globeActive(level) && level == null || player == null) {
             return 64;
         }
         if (this.effectiveLayer(level, player) == MapLayer.CAVE) {
@@ -1111,8 +1193,12 @@ public final class WorldMapScreen extends Screen {
         if (dimension == null) {
             return;
         }
-        int x = Mth.floor(this.viewport.screenToWorldX(this.camera, mouseX));
-        int z = Mth.floor(this.viewport.screenToWorldZ(this.camera, mouseY));
+        double[] picked = this.pickMapPoint(mouseX, mouseY);
+        if (picked == null) {
+            return;
+        }
+        int x = Mth.floor(picked[0]);
+        int z = Mth.floor(picked[1]);
         PreloadMarkerStore.get().add(dimension, x, z);
         this.showStatus(Component.translatable("screen.m4cne.preload.status.marker_added", x, z));
     }
@@ -1519,6 +1605,13 @@ public final class WorldMapScreen extends Screen {
                 return top;
             }
         }
+        if (level != null && this.globeActive(level)) {
+            // The globe shows the whole planet, so most columns are not recorded
+            // and have no height data. Sea level is a neutral default for the
+            // waypoint editor; the teleport itself resolves the real surface on
+            // the server.
+            return 64;
+        }
         LocalPlayer player = Minecraft.getInstance().player;
         return player != null ? Mth.floor(player.getY()) : 64;
     }
@@ -1526,5 +1619,40 @@ public final class WorldMapScreen extends Screen {
     private ResourceLocation currentDimension() {
         ClientLevel level = Minecraft.getInstance().level;
         return level != null ? level.dimension().location() : null;
+    }
+
+    /**
+     * @return {@code true} when the spherical world map should be drawn for the
+     *         given level (setting enabled and the level exposes planet data)
+     */
+    private boolean globeActive(ClientLevel level) {
+        return level != null
+                && ClientConfig.GLOBE_ENABLED.getAsBoolean()
+                && E2GeneratorCompat.geography(level) != null;
+    }
+
+    /**
+     * Block position below the cursor. On the globe the sphere is picked, on the
+     * flat map the camera conversion is used.
+     *
+     * @return {@code {x, z}} or {@code null} when the click missed the planet
+     */
+    private double[] pickMapPoint(double mouseX, double mouseY) {
+        ClientLevel level = Minecraft.getInstance().level;
+        if (level == null) {
+            return null;
+        }
+        if (this.globeActive(level)) {
+            return this.globeMap.pickMap(level, this.viewport, this.globeCamera, mouseX, mouseY);
+        }
+        return new double[] {
+                this.viewport.screenToWorldX(this.camera, mouseX),
+                this.viewport.screenToWorldZ(this.camera, mouseY) };
+    }
+
+    /** Re-centres the globe on the player and restores the minimum zoom. */
+    public void resetGlobeCamera() {
+        this.globeCamera.reset();
+        this.globeMap.markDirty();
     }
 }

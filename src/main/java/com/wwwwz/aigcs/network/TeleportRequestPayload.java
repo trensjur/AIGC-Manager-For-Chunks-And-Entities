@@ -12,7 +12,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.levelgen.Heightmap;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 
 /**
@@ -73,12 +72,18 @@ public record TeleportRequestPayload(ResourceLocation dimension, double x, doubl
                 // The Nether heightmaps point at the bedrock roof, so start at
                 // the player's own level and search the whole nether height.
                 safeY = SafePositions.resolve(level, blockX, blockZ, Mth.floor(player.getY()), false,
-                        64);
+                        96);
+            } else if (payload.surface) {
+                // Map teleports frequently point far outside the loaded area.
+                // Load the destination chunk first, then walk down from the top
+                // of the world to the highest standable surface block. This is
+                // what prevents globe teleports from ending below the terrain.
+                safeY = SafePositions.surfaceFromTop(level, blockX, blockZ);
             } else {
-                int preferredY = payload.surface
-                        ? level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, blockX, blockZ)
-                        : Mth.floor(payload.y);
-                safeY = SafePositions.resolve(level, blockX, blockZ, preferredY, payload.surface);
+                // Cave layer teleports keep the requested Y (the map slice), but
+                // the chunk still has to be loaded before the block states can be
+                // checked.
+                safeY = SafePositions.resolve(level, blockX, blockZ, Mth.floor(payload.y), false, 32);
             }
             if (safeY == Integer.MIN_VALUE) {
                 player.displayClientMessage(

@@ -20,6 +20,7 @@ public enum MapSettingsPage {
     CLAIM_ENTITY_RULES("screen.m4cne.page.claim_entity_rules", "screen.m4cne.page.claims"),
     PRELOAD("screen.m4cne.page.preload", "screen.m4cne.page.preload"),
     OVERLAYS("screen.m4cne.page.overlays", "screen.m4cne.page.overlays"),
+    EXPERIMENTAL("screen.m4cne.page.experimental", "screen.m4cne.page.main"),
     MINIMAP_HUD("screen.m4cne.page.minimap_hud", "screen.m4cne.page.minimap_hud"),
     MINIMAP_LAYOUT("screen.m4cne.page.minimap_layout", "screen.m4cne.page.minimap_layout"),
     COMPASS_LAYOUT("screen.m4cne.page.compass_layout", "screen.m4cne.page.compass_layout"),

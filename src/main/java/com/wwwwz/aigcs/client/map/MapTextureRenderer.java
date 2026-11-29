@@ -65,6 +65,10 @@ public final class MapTextureRenderer {
     private double builtMaxX;
     private double builtMaxZ;
 
+    /** Fixed rectangle mode (whole planet snapshot for the spherical map). */
+    private boolean hasFixedSnapshot;
+    private long lastFixedBuildAt;
+
     private boolean hasLastView;
     private double lastViewX;
     private double lastViewZ;
@@ -206,14 +210,127 @@ public final class MapTextureRenderer {
         this.texture.setFilter(this.smooth, false);
         this.dirty = true;
         this.hasSnapshot = false;
+        this.hasFixedSnapshot = false;
+    }
+
+    // ------------------------------------------------- fixed (planet) mode
+
+    /**
+     * Bakes a snapshot of an explicit world rectangle instead of the current
+     * camera view. The spherical map uses this to render the already existing
+     * world map texture onto the planet: the same DynamicTexture and pixel buffer
+     * as the flat map are reused, so no second planet texture is produced.
+     *
+     * @param refreshIntervalMs minimum delay between two data driven rebuilds
+     * @return {@code true} when the snapshot was rebuilt
+     */
+    public boolean buildFixedSnapshot(ClientLevel level, ResourceLocation dimension, MapLayer layer, int sliceY,
+            double minX, double minZ, double maxX, double maxZ, int maxSide, long refreshIntervalMs) {
+        double worldWidth = maxX - minX;
+        double worldHeight = maxZ - minZ;
+        if (!(worldWidth > 1.0D) || !(worldHeight > 1.0D)) {
+            return false;
+        }
+        int side = Mth.clamp(maxSide, 64, MAX_TEXTURE_SIDE);
+        int wantedWidth;
+        int wantedHeight;
+        if (worldWidth >= worldHeight) {
+            wantedWidth = side;
+            wantedHeight = Math.max(1, (int) Math.round(side * worldHeight / worldWidth));
+        } else {
+            wantedHeight = side;
+            wantedWidth = Math.max(1, (int) Math.round(side * worldWidth / worldHeight));
+        }
+        wantedWidth = Mth.clamp(wantedWidth, 1, MAX_TEXTURE_SIDE);
+        wantedHeight = Mth.clamp(wantedHeight, 1, MAX_TEXTURE_SIDE);
+        long pixelCount = (long) wantedWidth * wantedHeight;
+        if (pixelCount > MAX_TEXTURE_PIXELS) {
+            double factor = Math.sqrt(MAX_TEXTURE_PIXELS / (double) pixelCount);
+            wantedWidth = Math.max(1, (int) Math.floor(wantedWidth * factor));
+            wantedHeight = Math.max(1, (int) Math.floor(wantedHeight * factor));
+        }
+        if (wantedWidth != this.textureWidth || wantedHeight != this.textureHeight) {
+            this.createTexture(wantedWidth, wantedHeight);
+        }
+
+        long storeVersion = ClientChunkStore.get().version();
+        if (storeVersion != this.lastStoreVersion) {
+            this.lastStoreVersion = storeVersion;
+            this.dirty = true;
+        }
+        int style = ChunkColorCache.get().styleVersion();
+        if (style != this.lastStyle) {
+            this.lastStyle = style;
+            this.dirty = true;
+        }
+        if (layer != this.lastLayer || sliceY != this.lastSliceY) {
+            this.lastLayer = layer;
+            this.lastSliceY = sliceY;
+            this.dirty = true;
+        }
+        if (!dimension.equals(this.lastDimension)) {
+            this.lastDimension = dimension;
+            this.dirty = true;
+            this.hasFixedSnapshot = false;
+        }
+        if (!this.dirty) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (this.hasFixedSnapshot && now - this.lastFixedBuildAt < Math.max(0L, refreshIntervalMs)) {
+            // The chunk recorder updates the store every tick; only refresh the
+            // planet texture every few seconds so it is not baked continuously.
+            return false;
+        }
+        this.lastFixedBuildAt = now;
+        this.lastBuildAt = now;
+        this.dirty = false;
+        this.rasterise(dimension, minX, minZ, worldWidth, worldHeight, layer, sliceY);
+        // Never let the normal flat map draw pin this whole planet snapshot; the
+        // next flat frame rebuilds the view sized texture as usual.
+        this.hasSnapshot = false;
+        this.hasFixedSnapshot = true;
+        this.upload();
+        return true;
+    }
+
+    /** @return the pixel buffer of the last snapshot (world map texture data) */
+    public int[] snapshotPixels() {
+        return this.buffer;
+    }
+
+    public int snapshotWidth() {
+        return this.textureWidth;
+    }
+
+    public int snapshotHeight() {
+        return this.textureHeight;
+    }
+
+    public ResourceLocation textureId() {
+        return this.textureId;
     }
 
     private void rebuild(ClientLevel level, ResourceLocation dimension, MapCamera camera,
             double worldWidth, double worldHeight, MapLayer layer, int sliceY) {
-        Arrays.fill(this.buffer, 0);
-
         double minX = camera.centerX() - worldWidth / 2.0D;
         double minZ = camera.centerZ() - worldHeight / 2.0D;
+        this.rasterise(dimension, minX, minZ, worldWidth, worldHeight, layer, sliceY);
+        this.builtCenterX = camera.centerX();
+        this.builtCenterZ = camera.centerZ();
+        this.builtZoom = camera.zoom();
+        this.builtMinX = minX;
+        this.builtMinZ = minZ;
+        this.builtMaxX = minX + worldWidth;
+        this.builtMaxZ = minZ + worldHeight;
+        this.hasSnapshot = true;
+        this.hasFixedSnapshot = false;
+        this.upload();
+    }
+
+    private void rasterise(ResourceLocation dimension, double minX, double minZ, double worldWidth,
+            double worldHeight, MapLayer layer, int sliceY) {
+        Arrays.fill(this.buffer, 0);
         double maxX = minX + worldWidth;
         double maxZ = minZ + worldHeight;
         double pixelsPerBlockX = this.textureWidth / worldWidth;
@@ -309,16 +426,6 @@ public final class MapTextureRenderer {
                         }
                     });
         }
-
-        this.builtCenterX = camera.centerX();
-        this.builtCenterZ = camera.centerZ();
-        this.builtZoom = camera.zoom();
-        this.builtMinX = minX;
-        this.builtMinZ = minZ;
-        this.builtMaxX = minX + worldWidth;
-        this.builtMaxZ = minZ + worldHeight;
-        this.hasSnapshot = true;
-        this.upload();
     }
 
     /**

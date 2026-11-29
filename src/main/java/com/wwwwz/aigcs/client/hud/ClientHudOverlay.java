@@ -9,6 +9,7 @@ import com.wwwwz.aigcs.client.ClientConfig;
 import com.wwwwz.aigcs.client.ClientWorldKey;
 import com.wwwwz.aigcs.client.entity.ClientEntityMarkerCache;
 import com.wwwwz.aigcs.client.entity.EntityIconCache;
+import com.wwwwz.aigcs.client.geo.GeoFormatter;
 import com.wwwwz.aigcs.client.map.HighlightedPlayers;
 import com.wwwwz.aigcs.client.map.MapCamera;
 import com.wwwwz.aigcs.client.map.MapLayer;
@@ -872,10 +873,13 @@ public final class ClientHudOverlay {
     private List<Component> buildInfoLines(Minecraft minecraft, LocalPlayer player, ClientLevel level) {
         List<Component> lines = new ArrayList<>();
         if (ClientConfig.MINIMAP_SHOW_COORDINATES.getAsBoolean()) {
-            lines.add(Component.translatable("screen.m4cne.hud.coordinates",
-                    String.format(java.util.Locale.ROOT, "%.1f", player.getX()),
-                    String.format(java.util.Locale.ROOT, "%.1f", player.getY()),
-                    String.format(java.util.Locale.ROOT, "%.1f", player.getZ())));
+            Component coordinates = GeoFormatter.coordinates(level,
+                    player.getX(), player.getY(), player.getZ());
+            lines.add(coordinates != null ? coordinates
+                    : Component.translatable("screen.m4cne.hud.coordinates",
+                            String.format(java.util.Locale.ROOT, "%.1f", player.getX()),
+                            String.format(java.util.Locale.ROOT, "%.1f", player.getY()),
+                            String.format(java.util.Locale.ROOT, "%.1f", player.getZ())));
         }
         if (ClientConfig.MINIMAP_SHOW_BIOME.getAsBoolean()) {
             ResourceLocation biome = null;

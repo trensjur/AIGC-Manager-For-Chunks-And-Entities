@@ -26,6 +26,13 @@ import net.minecraft.world.level.material.MapColor;
 @SuppressWarnings("null")
 public final class ClientChunkSampler {
     private static final int STRIDE = 18;
+    /**
+     * Height of a column whose chunk is not loaded on the client. The relief
+     * shading must ignore those columns: an unloaded neighbour reads as the
+     * bottom of the world (min build height), which used to paint a dark line
+     * along the border of the recorded part of the map.
+     */
+    private static final int MISSING_HEIGHT = Integer.MIN_VALUE;
 
     private final int[] heights = new int[STRIDE * STRIDE];
     private final int[] caveHeights = new int[STRIDE * STRIDE];
@@ -54,8 +61,15 @@ public final class ClientChunkSampler {
 
         for (int x = -1; x <= 16; x++) {
             for (int z = -1; z <= 16; z++) {
-                this.heights[(x + 1) * STRIDE + (z + 1)] = level.getHeight(
-                        Heightmap.Types.WORLD_SURFACE, baseX + x, baseZ + z);
+                int columnX = baseX + x;
+                int columnZ = baseZ + z;
+                int index = (x + 1) * STRIDE + (z + 1);
+                if (!level.getChunkSource().hasChunk(columnX >> 4, columnZ >> 4)) {
+                    this.heights[index] = MISSING_HEIGHT;
+                    continue;
+                }
+                int height = level.getHeight(Heightmap.Types.WORLD_SURFACE, columnX, columnZ);
+                this.heights[index] = height <= minY + 1 ? MISSING_HEIGHT : height;
             }
         }
 
@@ -63,7 +77,7 @@ public final class ClientChunkSampler {
             for (int z = 0; z < 16; z++) {
                 int index = ChunkTile.index(x, z);
                 int top = this.heights[(x + 1) * STRIDE + (z + 1)];
-                if (top <= minY + 1) {
+                if (top == MISSING_HEIGHT || top <= minY + 1) {
                     continue;
                 }
 
@@ -84,10 +98,12 @@ public final class ClientChunkSampler {
 
                 // Relief: central difference of the four neighbour heights, light
                 // coming from the north-west. Negative means a slope facing west.
-                int west = this.heights[x * STRIDE + (z + 1)];
-                int east = this.heights[(x + 2) * STRIDE + (z + 1)];
-                int north = this.heights[(x + 1) * STRIDE + z];
-                int south = this.heights[(x + 1) * STRIDE + (z + 2)];
+                // Missing (unloaded) neighbours fall back to the centre height so
+                // the border of the recorded area never gets a fake dark slope.
+                int west = neighbourHeight(this.heights[x * STRIDE + (z + 1)], top);
+                int east = neighbourHeight(this.heights[(x + 2) * STRIDE + (z + 1)], top);
+                int north = neighbourHeight(this.heights[(x + 1) * STRIDE + z], top);
+                int south = neighbourHeight(this.heights[(x + 1) * STRIDE + (z + 2)], top);
                 double slopeX = (west - east) * 0.5D;
                 double slopeZ = (north - south) * 0.5D;
                 double factor = Math.max(0.60D, Math.min(1.40D, 1.0D + (slopeX + slopeZ) * 0.075D));
@@ -184,6 +200,7 @@ public final class ClientChunkSampler {
         return -1;
     }
 
+    /** -1 is the "no cave floor" result, Integer.MIN_VALUE an unloaded column. */
     private static int neighbourHeight(int height, int fallback) {
         return height < 0 ? fallback : height;
     }
