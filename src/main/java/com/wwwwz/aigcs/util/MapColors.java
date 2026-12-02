@@ -27,6 +27,20 @@ public final class MapColors {
         return (red << 16) | (green << 8) | blue;
     }
 
+    /**
+     * Applies a brightness factor to a colour of the
+     * {@link com.wwwwz.aigcs.core.ChunkTile}
+     * layout ({@code 0xAABBGGRR}, red in the lowest byte) and keeps that layout
+     * so the native image upload receives exactly what the tile contains.
+     */
+    public static int scaleAbgr(int abgr, double factor) {
+        int alpha = (abgr >>> 24) & 0xFF;
+        int red = clamp((int) Math.round((abgr & 0xFF) * factor));
+        int green = clamp((int) Math.round(((abgr >>> 8) & 0xFF) * factor));
+        int blue = clamp((int) Math.round(((abgr >>> 16) & 0xFF) * factor));
+        return (alpha << 24) | (blue << 16) | (green << 8) | red;
+    }
+
     private static int clamp(int value) {
         return value < 0 ? 0 : Math.min(value, 255);
     }

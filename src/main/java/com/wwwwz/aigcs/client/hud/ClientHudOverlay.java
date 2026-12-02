@@ -479,7 +479,10 @@ public final class ClientHudOverlay {
             int tickHeight = major ? 4 : (degree % 45 == 0 ? 3 : 2);
             graphics.fill(tickX, tickBottom - tickHeight, tickX + 1, tickBottom, tickColor);
         }
-        String[] cardinals = { "N", "E", "S", "W" };
+        // Minecraft yaw 0 faces +Z (south), so the cardinal at yaw 0 is S,
+        // yaw 90 is W (-X), yaw 180 is N (-Z) and yaw 270 is E (+X). The old
+        // table used 0 = N, which rotated every label by 180 degrees.
+        String[] cardinals = { "S", "W", "N", "E" };
         for (int index = 0; index < cardinals.length; index++) {
             float delta = Mth.wrapDegrees(index * 90.0F - heading);
             if (Math.abs(delta) > 60.0F) {

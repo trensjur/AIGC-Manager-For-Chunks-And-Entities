@@ -2,6 +2,7 @@ package com.wwwwz.aigcs.client.map;
 
 import com.wwwwz.aigcs.client.ClientConfig;
 import com.wwwwz.aigcs.core.ChunkTile;
+import com.wwwwz.aigcs.util.MapColors;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.util.Mth;
@@ -15,17 +16,37 @@ import net.minecraft.util.Mth;
  * it is cached per tile fingerprint and the renderer can simply copy ints.
  * Day/night brightness is applied as a translucent overlay by the screen, which
  * keeps the cache valid while the sun moves.
+ * <p>
+ * Relief shading is <b>not</b> part of the bake any more: it is derived from
+ * the
+ * recorded tile heights while the texture is rasterised, so neighbouring chunks
+ * always share the same height values and no seams can appear along chunk
+ * borders. The cache is read by the background rasteriser thread while the
+ * settings callbacks may clear it, so all access is synchronised.
  */
 @SuppressWarnings("null")
 public final class ChunkColorCache {
     private static final ChunkColorCache INSTANCE = new ChunkColorCache();
     private static final int MAX_ENTRIES = 32768;
 
+    /**
+     * The light/height settings a bake depends on, captured on the client
+     * thread when a map rebuild is requested. The worker thread must not read
+     * the config directly while the user may be editing it.
+     */
+    public record BakeStyle(boolean heightColor, double heightBlend, boolean dayNight, double lightIntensity) {
+        public static BakeStyle capture() {
+            return new BakeStyle(ClientConfig.MAP_HEIGHT_COLOR.getAsBoolean(),
+                    ClientConfig.MAP_HEIGHT_BLEND.get(), ClientConfig.MAP_DAY_NIGHT.getAsBoolean(),
+                    ClientConfig.MAP_LIGHT_INTENSITY.get());
+        }
+    }
+
     private record Baked(int style, int[] colors, int average) {
     }
 
     private final Long2ObjectOpenHashMap<Baked> baked = new Long2ObjectOpenHashMap<>();
-    private int styleVersion = 1;
+    private volatile int styleVersion = 1;
 
     private ChunkColorCache() {
     }
@@ -35,7 +56,7 @@ public final class ChunkColorCache {
     }
 
     /** All settings that change the baked colours bump this value. */
-    public void bumpStyle() {
+    public synchronized void bumpStyle() {
         this.styleVersion++;
     }
 
@@ -44,38 +65,36 @@ public final class ChunkColorCache {
     }
 
     /**
-     * Returns the 16x16 ARGB colours of {@code tile}, baking them on the first
-     * call for the current tile content and style version.
+     * Same as {@link #colors(ChunkTile, long, int, BakeStyle)} using the tile's
+     * current fingerprint.
      */
-    public int[] colors(ChunkTile tile) {
-        return this.colors(tile, tile.fingerprint());
+    public int[] colors(ChunkTile tile, int style, BakeStyle bakeStyle) {
+        return this.colors(tile, tile.fingerprint(), style, bakeStyle);
     }
 
     /**
-     * Same as {@link #colors(ChunkTile)} but reuses a fingerprint that was already
-     * computed when the tile was stored. The map renderer calls this for every
-     * visible chunk on every rebuild, so skipping the 16x16x5 hash matters.
+     * Returns the 16x16 colours of {@code tile}, baking them on the first call
+     * for the current tile content and style version.
      */
-    public int[] colors(ChunkTile tile, long fingerprint) {
-        return this.baked(tile, fingerprint).colors();
+    public int[] colors(ChunkTile tile, long fingerprint, int style, BakeStyle bakeStyle) {
+        return this.baked(tile, fingerprint, style, bakeStyle).colors();
     }
 
     /**
-     * One averaged ARGB colour of the tile, used when many chunks share a single
+     * One averaged colour of the tile, used when many chunks share a single
      * texture pixel. It avoids keeping a 16x16 colour array per visible chunk.
      */
-    public int averageColor(ChunkTile tile, long fingerprint) {
-        return this.baked(tile, fingerprint).average();
+    public int averageColor(ChunkTile tile, long fingerprint, int style, BakeStyle bakeStyle) {
+        return this.baked(tile, fingerprint, style, bakeStyle).average();
     }
 
-    private Baked baked(ChunkTile tile, long fingerprint) {
-        int style = this.styleVersion;
+    private synchronized Baked baked(ChunkTile tile, long fingerprint, int style, BakeStyle bakeStyle) {
         Baked cached = this.baked.get(fingerprint);
         if (cached != null && cached.style() == style) {
             return cached;
         }
 
-        int[] colors = bake(tile);
+        int[] colors = bake(tile, bakeStyle);
         Baked value = new Baked(style, colors, average(colors));
         if (this.baked.size() >= MAX_ENTRIES) {
             this.baked.clear();
@@ -105,17 +124,15 @@ public final class ChunkColorCache {
                 | (int) (red / count);
     }
 
-    public void clear() {
+    public synchronized void clear() {
         this.baked.clear();
     }
 
-    private static int[] bake(ChunkTile tile) {
-        boolean shading = ClientConfig.MAP_SHADING.getAsBoolean();
-        boolean heightColor = ClientConfig.MAP_HEIGHT_COLOR.getAsBoolean();
-        boolean dayNight = ClientConfig.MAP_DAY_NIGHT.getAsBoolean();
-        double shadingStrength = ClientConfig.MAP_SHADING_STRENGTH.get();
-        double heightBlend = ClientConfig.MAP_HEIGHT_BLEND.get();
-        double lightIntensity = ClientConfig.MAP_LIGHT_INTENSITY.get();
+    private static int[] bake(ChunkTile tile, BakeStyle style) {
+        boolean heightColor = style.heightColor();
+        boolean dayNight = style.dayNight();
+        double heightBlend = style.heightBlend();
+        double lightIntensity = style.lightIntensity();
 
         int[] colors = new int[ChunkTile.AREA];
         for (int index = 0; index < ChunkTile.AREA; index++) {
@@ -124,9 +141,6 @@ public final class ChunkColorCache {
                 continue;
             }
             double factor = 1.0D;
-            if (shading) {
-                factor *= 1.0D + tile.shade[index] / 160.0D * shadingStrength;
-            }
             if (heightColor) {
                 short height = tile.heights[index];
                 if (height != Short.MIN_VALUE) {
@@ -140,20 +154,8 @@ public final class ChunkColorCache {
                 double light = Math.max(sky, block);
                 factor *= 1.0D - (1.0D - (0.40D + 0.60D * light)) * lightIntensity;
             }
-            colors[index] = scale(color, factor);
+            colors[index] = factor == 1.0D ? color : MapColors.scaleAbgr(color, factor);
         }
         return colors;
-    }
-
-    /**
-     * Applies a brightness factor to a colour of the {@link ChunkTile} layout
-     * ({@code 0xAABBGGRR}, red in the lowest byte) and keeps that layout so the
-     * native image upload receives exactly what the tile contains.
-     */
-    private static int scale(int abgr, double factor) {
-        int red = Mth.clamp((int) Math.round((abgr & 0xFF) * factor), 0, 255);
-        int green = Mth.clamp((int) Math.round(((abgr >>> 8) & 0xFF) * factor), 0, 255);
-        int blue = Mth.clamp((int) Math.round(((abgr >>> 16) & 0xFF) * factor), 0, 255);
-        return 0xFF000000 | (blue << 16) | (green << 8) | red;
     }
 }

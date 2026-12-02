@@ -51,7 +51,7 @@ public final class CaveTileCache {
         return INSTANCE;
     }
 
-    public void ensureWorld(String world) {
+    public synchronized void ensureWorld(String world) {
         if (!world.equals(this.worldKey)) {
             this.worldKey = world;
             this.cache.clear();
@@ -59,7 +59,7 @@ public final class CaveTileCache {
     }
 
     /** Cached tile or {@code null} when it has not been sampled yet. */
-    public ChunkTile get(ResourceLocation dimension, int chunkX, int chunkZ, int sliceY) {
+    public synchronized ChunkTile get(ResourceLocation dimension, int chunkX, int chunkZ, int sliceY) {
         Key key = new Key(dimension, chunkX, chunkZ, sliceY);
         Cached cached = this.cache.get(key);
         if (cached == null) {
@@ -78,7 +78,8 @@ public final class CaveTileCache {
      *
      * @return {@code true} when the map should be redrawn
      */
-    public boolean sample(ClientLevel level, ResourceLocation dimension, int chunkX, int chunkZ, int sliceY) {
+    public synchronized boolean sample(ClientLevel level, ResourceLocation dimension, int chunkX, int chunkZ,
+            int sliceY) {
         Key key = new Key(dimension, chunkX, chunkZ, sliceY);
         Cached cached = this.cache.get(key);
         long lifetime = ClientConfig.MAP_CAVE_CACHE_SECONDS.get() * 1000L;
@@ -94,7 +95,7 @@ public final class CaveTileCache {
     }
 
     /** Drops all slices of a chunk after a block change. */
-    public void invalidateChunk(int chunkX, int chunkZ) {
+    public synchronized void invalidateChunk(int chunkX, int chunkZ) {
         Iterator<Map.Entry<Key, Cached>> iterator = this.cache.entrySet().iterator();
         while (iterator.hasNext()) {
             Key key = iterator.next().getKey();
@@ -104,11 +105,11 @@ public final class CaveTileCache {
         }
     }
 
-    public void clear() {
+    public synchronized void clear() {
         this.cache.clear();
     }
 
-    public int size() {
+    public synchronized int size() {
         return this.cache.size();
     }
 }

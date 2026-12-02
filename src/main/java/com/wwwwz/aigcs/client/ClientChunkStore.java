@@ -1,6 +1,7 @@
 package com.wwwwz.aigcs.client;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
@@ -50,13 +51,15 @@ public final class ClientChunkStore {
 
     private static final ClientChunkStore INSTANCE = new ClientChunkStore();
 
+    /** Guards the dimension map itself; each region map is its own monitor. */
+    private final Object lock = new Object();
     private final Map<ResourceLocation, DimensionStore> dimensions = new HashMap<>();
     private String worldKey = "";
     private ResourceLocation currentDimension;
     /**
      * Incremented on every mutation so the map texture only rebuilds when needed.
      */
-    private long version;
+    private volatile long version;
 
     private ClientChunkStore() {
     }
@@ -66,12 +69,14 @@ public final class ClientChunkStore {
     }
 
     public void ensureContext(String world, ResourceLocation dimension) {
-        if (!world.equals(this.worldKey)) {
-            this.worldKey = world;
-            this.dimensions.clear();
-            this.version++;
+        synchronized (this.lock) {
+            if (!world.equals(this.worldKey)) {
+                this.worldKey = world;
+                this.dimensions.clear();
+                this.version++;
+            }
+            this.currentDimension = dimension;
         }
-        this.currentDimension = dimension;
     }
 
     public void put(ResourceLocation dimension, int chunkX, int chunkZ, ChunkTile tile, EntityCensus entities,
@@ -85,103 +90,188 @@ public final class ClientChunkStore {
      */
     public void put(ResourceLocation dimension, int chunkX, int chunkZ, ChunkTile tile, EntityCensus entities,
             ResourceLocation biome, long tileFingerprint, long censusFingerprint) {
-        DimensionStore store = this.dimensions.computeIfAbsent(dimension, ignored -> new DimensionStore());
         int regionX = chunkX >> REGION_SHIFT;
         int regionZ = chunkZ >> REGION_SHIFT;
-        long regionKey = ChunkPos.asLong(regionX, regionZ);
-        Int2ObjectOpenHashMap<Entry> region = store.regions.get(regionKey);
         int localKey = ((chunkX & REGION_MASK) << REGION_SHIFT) | (chunkZ & REGION_MASK);
-        Entry previous = region != null ? region.get(localKey) : null;
-        if (previous != null
-                && previous.tileFingerprint() == tileFingerprint
-                && previous.censusFingerprint() == censusFingerprint
-                && Objects.equals(previous.biome(), biome)) {
-            // Identical sample: keep the existing entry. No allocation and no
-            // map texture rebuild are needed.
-            return;
+        DimensionStore store;
+        Int2ObjectOpenHashMap<Entry> region;
+        synchronized (this.lock) {
+            store = this.dimensions.computeIfAbsent(dimension, ignored -> new DimensionStore());
+            region = store.regions.get(ChunkPos.asLong(regionX, regionZ));
+            if (region == null) {
+                region = new Int2ObjectOpenHashMap<>();
+                store.regions.put(ChunkPos.asLong(regionX, regionZ), region);
+            }
         }
-        if (region == null) {
-            region = new Int2ObjectOpenHashMap<>();
-            store.regions.put(regionKey, region);
+        boolean added = false;
+        boolean changed = false;
+        synchronized (region) {
+            Entry previous = region.get(localKey);
+            if (previous != null
+                    && previous.tileFingerprint() == tileFingerprint
+                    && previous.censusFingerprint() == censusFingerprint
+                    && Objects.equals(previous.biome(), biome)) {
+                // Identical sample: keep the existing entry. No allocation and no
+                // map texture rebuild are needed.
+                return;
+            }
+            added = previous == null;
+            region.put(localKey, new Entry(tile, entities, biome, tileFingerprint, censusFingerprint));
+            changed = true;
         }
-        if (previous == null) {
-            store.size++;
+        synchronized (this.lock) {
+            if (added) {
+                store.size++;
+            }
+            if (changed) {
+                this.version++;
+            }
         }
-        region.put(localKey, new Entry(tile, entities, biome, tileFingerprint, censusFingerprint));
-        this.version++;
     }
 
     public Entry get(ResourceLocation dimension, int chunkX, int chunkZ) {
-        DimensionStore store = this.dimensions.get(dimension);
-        if (store == null) {
+        DimensionStore store;
+        synchronized (this.lock) {
+            store = this.dimensions.get(dimension);
+            if (store == null) {
+                return null;
+            }
+        }
+        Int2ObjectOpenHashMap<Entry> region;
+        synchronized (this.lock) {
+            region = store.regions.get(ChunkPos.asLong(chunkX >> REGION_SHIFT, chunkZ >> REGION_SHIFT));
+        }
+        if (region == null) {
             return null;
         }
-        Int2ObjectOpenHashMap<Entry> region = store.regions.get(
-                ChunkPos.asLong(chunkX >> REGION_SHIFT, chunkZ >> REGION_SHIFT));
-        return region != null
-                ? region.get(((chunkX & REGION_MASK) << REGION_SHIFT) | (chunkZ & REGION_MASK))
-                : null;
+        synchronized (region) {
+            return region.get(((chunkX & REGION_MASK) << REGION_SHIFT) | (chunkZ & REGION_MASK));
+        }
     }
 
     public Entry getCurrent(int chunkX, int chunkZ) {
-        return this.currentDimension != null ? this.get(this.currentDimension, chunkX, chunkZ) : null;
+        ResourceLocation dimension = this.currentDimension;
+        return dimension != null ? this.get(dimension, chunkX, chunkZ) : null;
     }
 
     public int size(ResourceLocation dimension) {
-        DimensionStore store = this.dimensions.get(dimension);
-        return store != null ? store.size : 0;
+        synchronized (this.lock) {
+            DimensionStore store = this.dimensions.get(dimension);
+            return store != null ? store.size : 0;
+        }
     }
 
     public void forEach(ResourceLocation dimension, BiConsumer<Long, Entry> consumer) {
-        DimensionStore store = this.dimensions.get(dimension);
-        if (store == null) {
-            return;
-        }
-        for (Long2ObjectMap.Entry<Int2ObjectOpenHashMap<Entry>> regionEntry : store.regions.long2ObjectEntrySet()) {
-            long regionKey = regionEntry.getLongKey();
-            int baseChunkX = ChunkPos.getX(regionKey) << REGION_SHIFT;
-            int baseChunkZ = ChunkPos.getZ(regionKey) << REGION_SHIFT;
-            for (Int2ObjectMap.Entry<Entry> chunkEntry : regionEntry.getValue().int2ObjectEntrySet()) {
-                int localKey = chunkEntry.getIntKey();
-                int chunkX = baseChunkX + (localKey >> REGION_SHIFT);
-                int chunkZ = baseChunkZ + (localKey & REGION_MASK);
-                consumer.accept(ChunkPos.asLong(chunkX, chunkZ), chunkEntry.getValue());
+        for (RegionView view : this.allRegionViews(dimension)) {
+            Int2ObjectOpenHashMap<Entry> map = view.map();
+            int[] localKeys;
+            Entry[] entries;
+            synchronized (map) {
+                int size = map.size();
+                localKeys = new int[size];
+                entries = new Entry[size];
+                int index = 0;
+                for (Int2ObjectMap.Entry<Entry> chunkEntry : map.int2ObjectEntrySet()) {
+                    localKeys[index] = chunkEntry.getIntKey();
+                    entries[index] = chunkEntry.getValue();
+                    index++;
+                }
+            }
+            for (int index = 0; index < localKeys.length; index++) {
+                int localKey = localKeys[index];
+                int chunkX = view.baseChunkX() + (localKey >> REGION_SHIFT);
+                int chunkZ = view.baseChunkZ() + (localKey & REGION_MASK);
+                consumer.accept(ChunkPos.asLong(chunkX, chunkZ), entries[index]);
             }
         }
+    }
+
+    private List<RegionView> allRegionViews(ResourceLocation dimension) {
+        List<RegionView> views = new java.util.ArrayList<>();
+        synchronized (this.lock) {
+            DimensionStore store = this.dimensions.get(dimension);
+            if (store == null) {
+                return views;
+            }
+            for (Long2ObjectMap.Entry<Int2ObjectOpenHashMap<Entry>> regionEntry : store.regions.long2ObjectEntrySet()) {
+                long regionKey = regionEntry.getLongKey();
+                views.add(new RegionView(ChunkPos.getX(regionKey) << REGION_SHIFT,
+                        ChunkPos.getZ(regionKey) << REGION_SHIFT, regionEntry.getValue()));
+            }
+        }
+        return views;
+    }
+
+    /**
+     * One region map plus its base chunk coordinates, used for lock free selection.
+     */
+    private record RegionView(int baseChunkX, int baseChunkZ, Int2ObjectOpenHashMap<Entry> map) {
+    }
+
+    /**
+     * Collects the region maps that intersect the given inclusive chunk
+     * rectangle. The outer map is only locked for this short lookup, so the
+     * renderer can then iterate a region without blocking the recorder on
+     * unrelated regions.
+     */
+    private List<RegionView> regionViews(ResourceLocation dimension, int minChunkX, int minChunkZ, int maxChunkX,
+            int maxChunkZ) {
+        int minRegionX = minChunkX >> REGION_SHIFT;
+        int minRegionZ = minChunkZ >> REGION_SHIFT;
+        int maxRegionX = maxChunkX >> REGION_SHIFT;
+        int maxRegionZ = maxChunkZ >> REGION_SHIFT;
+        List<RegionView> views = new java.util.ArrayList<>();
+        synchronized (this.lock) {
+            DimensionStore store = this.dimensions.get(dimension);
+            if (store == null) {
+                return views;
+            }
+            for (int regionX = minRegionX; regionX <= maxRegionX; regionX++) {
+                for (int regionZ = minRegionZ; regionZ <= maxRegionZ; regionZ++) {
+                    Int2ObjectOpenHashMap<Entry> region = store.regions.get(ChunkPos.asLong(regionX, regionZ));
+                    if (region != null) {
+                        views.add(new RegionView(regionX << REGION_SHIFT, regionZ << REGION_SHIFT, region));
+                    }
+                }
+            }
+        }
+        return views;
     }
 
     /**
      * Visits every cached chunk whose coordinates intersect the inclusive chunk
      * rectangle. Only the overlapping 32x32 regions are visited, so rendering a
      * small view stays cheap even when the cache holds millions of chunks.
+     * <p>
+     * The entries of a region are copied under a short lock and the consumer is
+     * invoked afterwards, so the render worker never blocks the recorder and
+     * no monitor is held while other caches are queried.
      */
     public void forEachRegion(ResourceLocation dimension, int minChunkX, int minChunkZ, int maxChunkX, int maxChunkZ,
             BiConsumer<Long, Entry> consumer) {
-        DimensionStore store = this.dimensions.get(dimension);
-        if (store == null) {
-            return;
-        }
-        int minRegionX = minChunkX >> REGION_SHIFT;
-        int minRegionZ = minChunkZ >> REGION_SHIFT;
-        int maxRegionX = maxChunkX >> REGION_SHIFT;
-        int maxRegionZ = maxChunkZ >> REGION_SHIFT;
-        for (int regionX = minRegionX; regionX <= maxRegionX; regionX++) {
-            for (int regionZ = minRegionZ; regionZ <= maxRegionZ; regionZ++) {
-                Int2ObjectOpenHashMap<Entry> region = store.regions.get(ChunkPos.asLong(regionX, regionZ));
-                if (region == null) {
+        for (RegionView view : this.regionViews(dimension, minChunkX, minChunkZ, maxChunkX, maxChunkZ)) {
+            Int2ObjectOpenHashMap<Entry> map = view.map();
+            int[] localKeys;
+            Entry[] entries;
+            synchronized (map) {
+                int capacity = map.size();
+                localKeys = new int[capacity];
+                entries = new Entry[capacity];
+                int index = 0;
+                for (Int2ObjectMap.Entry<Entry> chunkEntry : map.int2ObjectEntrySet()) {
+                    localKeys[index] = chunkEntry.getIntKey();
+                    entries[index] = chunkEntry.getValue();
+                    index++;
+                }
+            }
+            for (int index = 0; index < localKeys.length; index++) {
+                int localKey = localKeys[index];
+                int chunkX = view.baseChunkX() + (localKey >> REGION_SHIFT);
+                int chunkZ = view.baseChunkZ() + (localKey & REGION_MASK);
+                if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
                     continue;
                 }
-                int baseChunkX = regionX << REGION_SHIFT;
-                int baseChunkZ = regionZ << REGION_SHIFT;
-                for (Int2ObjectMap.Entry<Entry> chunkEntry : region.int2ObjectEntrySet()) {
-                    int localKey = chunkEntry.getIntKey();
-                    int chunkX = baseChunkX + (localKey >> REGION_SHIFT);
-                    int chunkZ = baseChunkZ + (localKey & REGION_MASK);
-                    if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
-                        continue;
-                    }
-                    consumer.accept(ChunkPos.asLong(chunkX, chunkZ), chunkEntry.getValue());
-                }
+                consumer.accept(ChunkPos.asLong(chunkX, chunkZ), entries[index]);
             }
         }
     }
@@ -191,7 +281,9 @@ public final class ClientChunkStore {
     }
 
     public String worldKey() {
-        return this.worldKey;
+        synchronized (this.lock) {
+            return this.worldKey;
+        }
     }
 
     public long version() {
@@ -199,9 +291,11 @@ public final class ClientChunkStore {
     }
 
     public void clear() {
-        this.dimensions.clear();
-        this.worldKey = "";
-        this.currentDimension = null;
-        this.version++;
+        synchronized (this.lock) {
+            this.dimensions.clear();
+            this.worldKey = "";
+            this.currentDimension = null;
+            this.version++;
+        }
     }
 }

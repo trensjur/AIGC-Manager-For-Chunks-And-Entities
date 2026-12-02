@@ -37,9 +37,6 @@ import net.minecraft.world.phys.AABB;
  */
 @SuppressWarnings("null")
 public final class ServerChunkSampler {
-    private static final int STRIDE = 18;
-
-    private final int[] heights = new int[STRIDE * STRIDE];
     private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
     /**
@@ -58,20 +55,13 @@ public final class ServerChunkSampler {
         int baseZ = chunkZ << 4;
         int minY = level.getMinBuildHeight();
 
-        for (int x = -1; x <= 16; x++) {
-            for (int z = -1; z <= 16; z++) {
-                this.heights[(x + 1) * STRIDE + (z + 1)] = level.getHeight(
-                        Heightmap.Types.WORLD_SURFACE, baseX + x, baseZ + z);
-            }
-        }
-
         for (int x = 0; x < 16; x++) {
             for (int z = 0; z < 16; z++) {
-                int index = ChunkTile.index(x, z);
-                int top = this.heights[(x + 1) * STRIDE + (z + 1)];
+                int top = level.getHeight(Heightmap.Types.WORLD_SURFACE, baseX + x, baseZ + z);
                 if (top <= minY + 1) {
                     continue;
                 }
+                int index = ChunkTile.index(x, z);
                 BlockPos pos = this.cursor.set(baseX + x, top - 1, baseZ + z);
                 BlockState state = level.getBlockState(pos);
                 if (state.isAir()) {
@@ -86,15 +76,6 @@ public final class ServerChunkSampler {
                 }
                 tile.colors[index] = MapColors.rgbToAbgr(rgb);
                 tile.heights[index] = (short) (top - 1);
-
-                int west = this.heights[x * STRIDE + (z + 1)];
-                int east = this.heights[(x + 2) * STRIDE + (z + 1)];
-                int north = this.heights[(x + 1) * STRIDE + z];
-                int south = this.heights[(x + 1) * STRIDE + (z + 2)];
-                double slopeX = (west - east) * 0.5D;
-                double slopeZ = (north - south) * 0.5D;
-                double factor = Math.max(0.60D, Math.min(1.40D, 1.0D + (slopeX + slopeZ) * 0.075D));
-                tile.shade[index] = (byte) Math.round((factor - 1.0D) * 160.0D);
 
                 BlockPos above = pos.above();
                 tile.skyLight[index] = (byte) level.getBrightness(LightLayer.SKY, above);

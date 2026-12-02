@@ -4,9 +4,14 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.logging.LogUtils;
 import com.wwwwz.aigcs.client.ClientChunkStore;
 import com.wwwwz.aigcs.client.ClientConfig;
 import com.wwwwz.aigcs.client.claim.ClaimStore;
@@ -40,6 +45,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import org.slf4j.Logger;
 
 /**
  * Software sphere renderer of the world map.
@@ -60,6 +66,7 @@ import net.minecraft.world.level.ChunkPos;
  */
 @SuppressWarnings("null")
 public final class GlobeMapRenderer {
+    private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicInteger NEXT_ID = new AtomicInteger();
     private static final int MAX_SIDE = 1024;
     private static final int MIN_SIDE = 64;
@@ -94,6 +101,33 @@ public final class GlobeMapRenderer {
 
     private final Minecraft minecraft = Minecraft.getInstance();
 
+    /**
+     * Software sphere ray casting is expensive (up to a million pixels), so it
+     * runs on its own daemon thread. The render thread only uploads the finished
+     * pixels and blits the previous frame while a new one is being baked.
+     */
+    private static final ExecutorService SPHERE_EXECUTOR = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "m4cne-globe-raster");
+        thread.setDaemon(true);
+        thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+        return thread;
+    });
+
+    /** Immutable description of one sphere bake. */
+    private record SphereRequest(long id, int width, int height, int radius, int step, double yaw, double pitch,
+            double zoom, PlanetProjection projection, int mapWidth, int mapHeight, int[] mapPixels) {
+    }
+
+    private record SphereResult(SphereRequest request, int[] pixels) {
+    }
+
+    private final AtomicLong sphereIds = new AtomicLong();
+    private final AtomicReference<SphereRequest> spherePending = new AtomicReference<>();
+    private final AtomicReference<SphereResult> sphereCompleted = new AtomicReference<>();
+    private final Object sphereLock = new Object();
+    private boolean sphereRunning;
+    private volatile boolean sphereInFlight;
+
     private DynamicTexture screen;
     private ResourceLocation screenId;
     private int screenWidth;
@@ -121,6 +155,8 @@ public final class GlobeMapRenderer {
     }
 
     public void close() {
+        this.spherePending.set(null);
+        this.sphereCompleted.set(null);
         if (this.screenId != null) {
             this.minecraft.getTextureManager().release(this.screenId);
         }
@@ -235,6 +271,7 @@ public final class GlobeMapRenderer {
         // replicated into a 2x2 block; once the camera rests one crisp pass is
         // rendered. That keeps rotation smooth without ever rebaking the map.
         int step = moving ? 2 : 1;
+        this.applyCompletedSphere(mapTexture);
         boolean changed = this.dirty
                 || Math.abs(camera.yaw() - this.builtYaw) > 1.0E-6D
                 || Math.abs(camera.pitch() - this.builtPitch) > 1.0E-6D
@@ -243,17 +280,9 @@ public final class GlobeMapRenderer {
                 || step != this.builtStep;
         if (changed) {
             long interval = moving ? ClientConfig.GLOBE_REBUILD_INTERVAL_MS.getAsInt() : 0L;
-            if (this.dirty || now - this.lastBuildAt >= interval) {
-                if (this.paintSphere(projection, mapTexture, camera, radius, step)) {
-                    this.builtYaw = camera.yaw();
-                    this.builtPitch = camera.pitch();
-                    this.builtZoom = camera.zoom();
-                    this.builtRadius = radius;
-                    this.builtStep = step;
-                    this.dirty = false;
-                    this.lastBuildAt = now;
-                    this.upload();
-                }
+            if (!this.sphereInFlight && (this.dirty || now - this.lastBuildAt >= interval)) {
+                this.submitSphere(projection, mapTexture, camera, radius, step);
+                this.lastBuildAt = now;
             }
         }
         if (this.screenId != null) {
@@ -297,38 +326,111 @@ public final class GlobeMapRenderer {
         this.builtStep = -1;
     }
 
-    /**
-     * Ray casts the planet into the sphere texture. The colour source is the
-     * world map texture the flat map already uses; the camera rotation is undone
-     * per pixel so the rendered surface matches the overlays and the picking
-     * math exactly.
-     *
-     * @param step pixels per ray cast, 2 while moving, 1 when the camera rests
-     */
-    private boolean paintSphere(PlanetProjection projection, MapTextureRenderer mapTexture, GlobeCamera camera,
+    // --------------------------------------------------- sphere background bake
+
+    private void submitSphere(PlanetProjection projection, MapTextureRenderer mapTexture, GlobeCamera camera,
             int radius, int step) {
-        int width = this.screenWidth;
-        int height = this.screenHeight;
-        if (width <= 0 || height <= 0 || this.screenPixels.length != width * height) {
-            return false;
-        }
         int mapWidth = mapTexture.snapshotWidth();
         int mapHeight = mapTexture.snapshotHeight();
         int[] mapPixels = mapTexture.snapshotPixels();
-        if (mapWidth <= 0 || mapHeight <= 0 || mapPixels.length < mapWidth * mapHeight) {
+        if (this.screenWidth <= 0 || this.screenHeight <= 0
+                || this.screenPixels.length != this.screenWidth * this.screenHeight
+                || mapWidth <= 0 || mapHeight <= 0 || mapPixels.length < mapWidth * mapHeight) {
+            return;
+        }
+        SphereRequest request = new SphereRequest(this.sphereIds.incrementAndGet(), this.screenWidth,
+                this.screenHeight, Math.max(1, radius), Math.max(1, step), camera.yaw(), camera.pitch(),
+                camera.zoom(), projection, mapWidth, mapHeight, mapPixels);
+        this.sphereInFlight = true;
+        this.spherePending.set(request);
+        synchronized (this.sphereLock) {
+            if (!this.sphereRunning) {
+                this.sphereRunning = true;
+                SPHERE_EXECUTOR.execute(this::drainSphere);
+            }
+        }
+    }
+
+    private void drainSphere() {
+        while (true) {
+            SphereRequest request = this.spherePending.getAndSet(null);
+            if (request != null) {
+                // Hop to the newest camera state instead of rendering stale ones.
+                if (this.spherePending.get() != null) {
+                    continue;
+                }
+                try {
+                    int[] pixels = paintSphere(request.width(), request.height(), request.radius(),
+                            request.step(), request.yaw(), request.pitch(), request.projection(),
+                            request.mapPixels(), request.mapWidth(), request.mapHeight());
+                    if (pixels != null) {
+                        this.sphereCompleted.set(new SphereResult(request, pixels));
+                    }
+                } catch (RuntimeException exception) {
+                    LOGGER.error("Failed to rasterise the spherical map", exception);
+                }
+                continue;
+            }
+            synchronized (this.sphereLock) {
+                if (this.spherePending.get() == null) {
+                    this.sphereRunning = false;
+                    this.sphereInFlight = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Uploads a finished sphere bake and records the camera state it belongs to.
+     */
+    private boolean applyCompletedSphere(MapTextureRenderer mapTexture) {
+        SphereResult result = this.sphereCompleted.getAndSet(null);
+        if (result == null) {
             return false;
         }
+        SphereRequest request = result.request();
+        if (request.width() != this.screenWidth || request.height() != this.screenHeight
+                || this.screenPixels.length != this.screenWidth * this.screenHeight) {
+            return false;
+        }
+        this.screenPixels = result.pixels();
+        this.upload();
+        this.builtYaw = request.yaw();
+        this.builtPitch = request.pitch();
+        this.builtZoom = request.zoom();
+        this.builtRadius = request.radius();
+        this.builtStep = request.step();
+        // Keep the dirty flag when the world map or the projection changed while
+        // this bake was running: the sphere has to be projected again.
+        this.dirty = request.mapPixels() != mapTexture.snapshotPixels()
+                || request.projection() != this.lastProjection;
+        return true;
+    }
+
+    /**
+     * Ray casts the planet into a fresh pixel buffer. This runs on the globe
+     * worker thread; the projection and the map snapshot passed in are
+     * immutable, so no game state is touched here.
+     *
+     * @param step pixels per ray cast, 2 while moving, 1 when the camera rests
+     */
+    private static int[] paintSphere(int width, int height, int radius, int step, double cameraYaw,
+            double cameraPitch, PlanetProjection projection, int[] mapPixels, int mapWidth, int mapHeight) {
+        if (width <= 0 || height <= 0 || mapWidth <= 0 || mapHeight <= 0
+                || mapPixels.length < mapWidth * mapHeight) {
+            return null;
+        }
         int block = Math.max(1, step);
-        java.util.Arrays.fill(this.screenPixels, 0);
-        int[] pixels = this.screenPixels;
+        int[] pixels = new int[width * height];
         double centreX = width / 2.0D;
         double centreY = height / 2.0D;
         double planetRadius = Math.max(1.0D, radius);
         double radiusSquared = planetRadius * planetRadius;
-        double cosYaw = Math.cos(camera.yaw());
-        double sinYaw = Math.sin(camera.yaw());
-        double cosPitch = Math.cos(camera.pitch());
-        double sinPitch = Math.sin(camera.pitch());
+        double cosYaw = Math.cos(cameraYaw);
+        double sinYaw = Math.sin(cameraYaw);
+        double cosPitch = Math.cos(cameraPitch);
+        double sinPitch = Math.sin(cameraPitch);
         for (int pixelY = 0; pixelY < height; pixelY += block) {
             double dy = pixelY + block * 0.5D - centreY;
             int yEnd = Math.min(pixelY + block, height);
@@ -352,7 +454,7 @@ public final class GlobeMapRenderer {
                 double longitude = Math.toDegrees(Math.atan2(x2, z2));
                 double mapZ = projection.zAtLut(latitude);
                 double mapX = projection.xAtLut(latitude, longitude);
-                int color = this.sampleMap(projection, mapPixels, mapWidth, mapHeight,
+                int color = sampleMap(projection, mapPixels, mapWidth, mapHeight,
                         latitude, longitude, mapX, mapZ);
                 // Lighting and limb darkening stay fixed to the camera so the
                 // visible side is always readable while the planet spins.
@@ -380,7 +482,7 @@ public final class GlobeMapRenderer {
                 }
             }
         }
-        return true;
+        return pixels;
     }
 
     /**
@@ -388,17 +490,17 @@ public final class GlobeMapRenderer {
      * the opposite map edge, so the left and right borders of the map meet
      * without a hard colour jump on the sphere.
      */
-    private int sampleMap(PlanetProjection projection, int[] pixels, int width, int height, double latitude,
+    private static int sampleMap(PlanetProjection projection, int[] pixels, int width, int height, double latitude,
             double longitude, double mapX, double mapZ) {
         double mapMinX = projection.mapMinX();
         double mapMinZ = projection.mapMinZ();
-        int color = this.sample(pixels, width, height,
+        int color = sample(pixels, width, height,
                 (mapX - mapMinX) / projection.mapWidth(), (mapZ - mapMinZ) / projection.mapHeight());
         color = opaque(color);
         double absLongitude = Math.abs(longitude);
         if (absLongitude > SEAM_BLEND_START) {
             double oppositeX = projection.xAtLut(latitude, longitude > 0.0D ? -180.0D : 180.0D);
-            int opposite = this.sample(pixels, width, height,
+            int opposite = sample(pixels, width, height,
                     (oppositeX - mapMinX) / projection.mapWidth(),
                     (mapZ - mapMinZ) / projection.mapHeight());
             double t = (absLongitude - SEAM_BLEND_START) / (180.0D - SEAM_BLEND_START);
@@ -412,7 +514,7 @@ public final class GlobeMapRenderer {
         return (color >>> 24) == 0 ? OCEAN : (color | 0xFF000000);
     }
 
-    private int sample(int[] pixels, int width, int height, double u, double v) {
+    private static int sample(int[] pixels, int width, int height, double u, double v) {
         double fx = Mth.clamp(u, 0.0D, 1.0D) * (width - 1);
         double fy = Mth.clamp(v, 0.0D, 1.0D) * (height - 1);
         int x0 = (int) fx;
@@ -450,12 +552,12 @@ public final class GlobeMapRenderer {
         if (image == null) {
             return;
         }
-        int index = 0;
-        for (int y = 0; y < this.screenHeight; y++) {
-            for (int x = 0; x < this.screenWidth; x++) {
-                image.setPixelRGBA(x, y, this.screenPixels[index++]);
-            }
+        int[] source = this.screenPixels;
+        if (source.length < this.screenWidth * this.screenHeight) {
+            return;
         }
+        int[] cursor = { 0 };
+        image.applyToAllPixels(ignored -> source[cursor[0]++]);
         this.screen.upload();
     }
 

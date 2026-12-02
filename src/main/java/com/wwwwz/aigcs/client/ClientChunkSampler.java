@@ -12,30 +12,26 @@ import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.MapColor;
 
 /**
  * Turns one loaded client chunk into a {@link ChunkTile}.
  * <p>
- * Height, colour, relief and light are sampled separately so the renderer can
- * adjust shading and the day/night cycle later without touching a single block
- * again. Neighbouring chunks are only read through the heightmap, which never
- * triggers chunk loading on the client.
+ * Height, colour and light are sampled separately so the renderer can adjust
+ * shading and the day/night cycle later without touching a single block again.
+ * Only the chunk's own 16x16 columns are read, through the already resolved
+ * {@link LevelChunk}, so no per-column chunk lookup is needed. Relief shading
+ * is
+ * derived from the heights of neighbouring <em>recorded tiles</em> when the map
+ * texture is rasterised. That keeps the sample cheap and, more importantly,
+ * makes the shading independent of which chunks happened to be loaded at sample
+ * time (the old neighbour heightmap reads painted dark seams along borders).
  */
 @SuppressWarnings("null")
 public final class ClientChunkSampler {
-    private static final int STRIDE = 18;
-    /**
-     * Height of a column whose chunk is not loaded on the client. The relief
-     * shading must ignore those columns: an unloaded neighbour reads as the
-     * bottom of the world (min build height), which used to paint a dark line
-     * along the border of the recorded part of the map.
-     */
-    private static final int MISSING_HEIGHT = Integer.MIN_VALUE;
-
-    private final int[] heights = new int[STRIDE * STRIDE];
-    private final int[] caveHeights = new int[STRIDE * STRIDE];
 
     /**
      * Samples {@code chunkX/chunkZ} into {@code tile}.
@@ -55,63 +51,40 @@ public final class ClientChunkSampler {
 
         Minecraft minecraft = Minecraft.getInstance();
         BlockColors blockColors = minecraft.getBlockColors();
+        LevelLightEngine lightEngine = level.getLightEngine();
+        LayerLightEventListener skyLight = lightEngine.getLayerListener(LightLayer.SKY);
+        LayerLightEventListener blockLight = lightEngine.getLayerListener(LightLayer.BLOCK);
         int baseX = chunkX << 4;
         int baseZ = chunkZ << 4;
         int minY = level.getMinBuildHeight();
 
-        for (int x = -1; x <= 16; x++) {
-            for (int z = -1; z <= 16; z++) {
-                int columnX = baseX + x;
-                int columnZ = baseZ + z;
-                int index = (x + 1) * STRIDE + (z + 1);
-                if (!level.getChunkSource().hasChunk(columnX >> 4, columnZ >> 4)) {
-                    this.heights[index] = MISSING_HEIGHT;
-                    continue;
-                }
-                int height = level.getHeight(Heightmap.Types.WORLD_SURFACE, columnX, columnZ);
-                this.heights[index] = height <= minY + 1 ? MISSING_HEIGHT : height;
-            }
-        }
-
         for (int x = 0; x < 16; x++) {
             for (int z = 0; z < 16; z++) {
-                int index = ChunkTile.index(x, z);
-                int top = this.heights[(x + 1) * STRIDE + (z + 1)];
-                if (top == MISSING_HEIGHT || top <= minY + 1) {
+                // ChunkAccess#getHeight is the top non-air block; Level#getHeight
+                // adds one. The block at the top is what the map samples.
+                int top = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, x, z);
+                if (top <= minY) {
                     continue;
                 }
-
-                BlockPos pos = new BlockPos(baseX + x, top - 1, baseZ + z);
-                BlockState state = level.getBlockState(pos);
+                int index = ChunkTile.index(x, z);
+                BlockPos pos = new BlockPos(baseX + x, top, baseZ + z);
+                BlockState state = chunk.getBlockState(pos);
                 if (state.isAir()) {
-                    tile.heights[index] = (short) (top - 1);
+                    tile.heights[index] = (short) top;
                     continue;
                 }
 
                 int rgb = baseColor(level, blockColors, pos, state);
                 FluidState fluid = state.getFluidState();
                 if (!fluid.isEmpty()) {
-                    rgb = MapColors.scaleRgb(rgb, waterDepthFactor(level, pos, minY));
+                    rgb = MapColors.scaleRgb(rgb, waterDepthFactor(chunk, pos, minY));
                 }
                 tile.colors[index] = MapColors.rgbToAbgr(rgb);
-                tile.heights[index] = (short) (top - 1);
-
-                // Relief: central difference of the four neighbour heights, light
-                // coming from the north-west. Negative means a slope facing west.
-                // Missing (unloaded) neighbours fall back to the centre height so
-                // the border of the recorded area never gets a fake dark slope.
-                int west = neighbourHeight(this.heights[x * STRIDE + (z + 1)], top);
-                int east = neighbourHeight(this.heights[(x + 2) * STRIDE + (z + 1)], top);
-                int north = neighbourHeight(this.heights[(x + 1) * STRIDE + z], top);
-                int south = neighbourHeight(this.heights[(x + 1) * STRIDE + (z + 2)], top);
-                double slopeX = (west - east) * 0.5D;
-                double slopeZ = (north - south) * 0.5D;
-                double factor = Math.max(0.60D, Math.min(1.40D, 1.0D + (slopeX + slopeZ) * 0.075D));
-                tile.shade[index] = (byte) Math.round((factor - 1.0D) * 160.0D);
+                tile.heights[index] = (short) top;
 
                 BlockPos above = pos.above();
-                tile.skyLight[index] = (byte) level.getBrightness(LightLayer.SKY, above);
-                tile.blockLight[index] = (byte) level.getBrightness(LightLayer.BLOCK, above);
+                tile.skyLight[index] = (byte) skyLight.getLightValue(above);
+                tile.blockLight[index] = (byte) blockLight.getLightValue(above);
             }
         }
         return true;
@@ -136,28 +109,24 @@ public final class ClientChunkSampler {
 
         Minecraft minecraft = Minecraft.getInstance();
         BlockColors blockColors = minecraft.getBlockColors();
+        LevelLightEngine lightEngine = level.getLightEngine();
+        LayerLightEventListener skyLight = lightEngine.getLayerListener(LightLayer.SKY);
+        LayerLightEventListener blockLight = lightEngine.getLayerListener(LightLayer.BLOCK);
         int baseX = chunkX << 4;
         int baseZ = chunkZ << 4;
         int minY = level.getMinBuildHeight();
         int maxY = level.getMaxBuildHeight() - 1;
         int top = Mth.clamp(sliceY, minY + 1, maxY);
 
-        for (int x = -1; x <= 16; x++) {
-            for (int z = -1; z <= 16; z++) {
-                this.caveHeights[(x + 1) * STRIDE + (z + 1)] = this.findCaveFloor(
-                        level, baseX + x, baseZ + z, top, minY);
-            }
-        }
-
         for (int x = 0; x < 16; x++) {
             for (int z = 0; z < 16; z++) {
-                int foundY = this.caveHeights[(x + 1) * STRIDE + (z + 1)];
+                int foundY = this.findCaveFloor(chunk, baseX + x, baseZ + z, top, minY);
                 if (foundY < minY) {
                     continue;
                 }
                 int index = ChunkTile.index(x, z);
                 BlockPos pos = new BlockPos(baseX + x, foundY, baseZ + z);
-                BlockState state = level.getBlockState(pos);
+                BlockState state = chunk.getBlockState(pos);
                 if (state.isAir()) {
                     continue;
                 }
@@ -165,34 +134,25 @@ public final class ClientChunkSampler {
                 int rgb = baseColor(level, blockColors, pos, state);
                 FluidState fluid = state.getFluidState();
                 if (!fluid.isEmpty()) {
-                    rgb = MapColors.scaleRgb(rgb, waterDepthFactor(level, pos, minY));
+                    rgb = MapColors.scaleRgb(rgb, waterDepthFactor(chunk, pos, minY));
                 }
                 tile.colors[index] = MapColors.rgbToAbgr(rgb);
                 tile.heights[index] = (short) foundY;
 
-                int west = neighbourHeight(this.caveHeights[x * STRIDE + (z + 1)], foundY);
-                int east = neighbourHeight(this.caveHeights[(x + 2) * STRIDE + (z + 1)], foundY);
-                int north = neighbourHeight(this.caveHeights[(x + 1) * STRIDE + z], foundY);
-                int south = neighbourHeight(this.caveHeights[(x + 1) * STRIDE + (z + 2)], foundY);
-                double slopeX = (west - east) * 0.5D;
-                double slopeZ = (north - south) * 0.5D;
-                double factor = Math.max(0.60D, Math.min(1.40D, 1.0D + (slopeX + slopeZ) * 0.075D));
-                tile.shade[index] = (byte) Math.round((factor - 1.0D) * 160.0D);
-
                 BlockPos above = pos.above();
-                tile.skyLight[index] = (byte) level.getBrightness(LightLayer.SKY, above);
-                tile.blockLight[index] = (byte) level.getBrightness(LightLayer.BLOCK, above);
+                tile.skyLight[index] = (byte) skyLight.getLightValue(above);
+                tile.blockLight[index] = (byte) blockLight.getLightValue(above);
             }
         }
         return true;
     }
 
     /** Returns the first non-air block at or below {@code top}, or -1. */
-    private int findCaveFloor(ClientLevel level, int worldX, int worldZ, int top, int minY) {
+    private int findCaveFloor(LevelChunk chunk, int worldX, int worldZ, int top, int minY) {
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos(worldX, top, worldZ);
         for (int y = top; y >= minY; y--) {
             cursor.setY(y);
-            BlockState state = level.getBlockState(cursor);
+            BlockState state = chunk.getBlockState(cursor);
             if (!state.isAir()) {
                 return y;
             }
@@ -200,11 +160,7 @@ public final class ClientChunkSampler {
         return -1;
     }
 
-    /** -1 is the "no cave floor" result, Integer.MIN_VALUE an unloaded column. */
-    private static int neighbourHeight(int height, int fallback) {
-        return height < 0 ? fallback : height;
-    }
-
+    /** -1 is the "no cave floor" result of {@link #findCaveFloor}. */
     private static int baseColor(ClientLevel level, BlockColors blockColors, BlockPos pos, BlockState state) {
         int tint = blockColors.getColor(state, level, pos, 0);
         if (tint != -1) {
@@ -217,7 +173,7 @@ public final class ClientChunkSampler {
         return MapColors.abgrToRgb(mapColor.calculateRGBColor(MapColor.Brightness.NORMAL));
     }
 
-    private static double waterDepthFactor(ClientLevel level, BlockPos surface, int minY) {
+    private static double waterDepthFactor(LevelChunk chunk, BlockPos surface, int minY) {
         int depth = 0;
         BlockPos.MutableBlockPos cursor = surface.mutable();
         for (int i = 0; i < 12; i++) {
@@ -225,7 +181,7 @@ public final class ClientChunkSampler {
             if (cursor.getY() <= minY) {
                 break;
             }
-            if (level.getBlockState(cursor).getFluidState().isEmpty()) {
+            if (chunk.getBlockState(cursor).getFluidState().isEmpty()) {
                 break;
             }
             depth++;
