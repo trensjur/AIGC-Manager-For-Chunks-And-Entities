@@ -649,6 +649,22 @@ public final class ClientConfig {
                         .translation("m4cne.configuration.globe.overlayOpacity")
                         .defineInRange("globe.overlayOpacity", 0.65D, 0.0D, 1.0D);
 
+        // ------------------------------------------- hardware acceleration
+
+        public static final ModConfigSpec.BooleanValue GPU_ACCELERATION = BUILDER
+                        .comment("Render the relief shading and the map canvas on the GPU.",
+                                        "Also asks the operating system to run the game on a dedicated GPU.",
+                                        "Configured from the \"Experimental settings\" page of the world map menu.")
+                        .translation("m4cne.configuration.experimental.hardwareAcceleration")
+                        .define("experimental.hardwareAcceleration", false);
+
+        public static final ModConfigSpec.ConfigValue<String> GPU_ADAPTER = BUILDER
+                        .comment("PCI key (vendor-device-subsystem) of the dedicated GPU to prefer; empty = automatic.",
+                                        "Written to the Windows per-application GPU preference and applied after a restart.",
+                                        "Configured from the \"Experimental settings\" page of the world map menu.")
+                        .translation("m4cne.configuration.experimental.accelerationAdapter")
+                        .define("experimental.accelerationAdapter", "");
+
         public static final ModConfigSpec SPEC = BUILDER.build();
 
         private ClientConfig() {

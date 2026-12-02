@@ -156,7 +156,9 @@ public final class MapPresetStore {
             bool("claims.notify", ClientConfig.CLAIM_NOTIFY),
             enumeration("claims.enterMessageMode", ClientConfig.CLAIM_ENTER_MESSAGE_MODE,
                     com.wwwwz.aigcs.client.claim.ClaimMessageMode.class),
-            decimal("claims.opacity", ClientConfig.CLAIM_OPACITY));
+            decimal("claims.opacity", ClientConfig.CLAIM_OPACITY),
+            bool("experimental.hardwareAcceleration", ClientConfig.GPU_ACCELERATION),
+            text("experimental.accelerationAdapter", ClientConfig.GPU_ADAPTER));
 
     private final Path file;
     private final Map<String, Map<String, String>> slots = new LinkedHashMap<>();
@@ -278,6 +280,10 @@ public final class MapPresetStore {
         return new Setting(id, () -> value.get().name(),
                 parsed -> value.set(Enum.valueOf(type, parsed)),
                 () -> value.getDefault().name());
+    }
+
+    private static Setting text(String id, ModConfigSpec.ConfigValue<String> value) {
+        return new Setting(id, value::get, value::set, value::getDefault);
     }
 
     private static final class PresetFile {

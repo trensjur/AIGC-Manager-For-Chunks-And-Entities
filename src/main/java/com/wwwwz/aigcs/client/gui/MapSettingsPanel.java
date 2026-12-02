@@ -14,6 +14,10 @@ import com.wwwwz.aigcs.client.claim.ClaimSyncManager;
 import com.wwwwz.aigcs.client.claim.EntityRuleCatalog;
 import com.wwwwz.aigcs.client.chunk.ChunkQueryService;
 import com.wwwwz.aigcs.client.globe.GlobeProjection;
+import com.wwwwz.aigcs.client.gpu.GlMapShader;
+import com.wwwwz.aigcs.client.gpu.GpuAdapter;
+import com.wwwwz.aigcs.client.gpu.GpuPreference;
+import com.wwwwz.aigcs.client.gpu.GpuProbe;
 import com.wwwwz.aigcs.client.gui.widget.MapColorButton;
 import com.wwwwz.aigcs.client.gui.widget.MapNumberField;
 import com.wwwwz.aigcs.client.gui.widget.MapSlider;
@@ -2201,6 +2205,9 @@ public final class MapSettingsPanel {
      * whole menu entry.
      */
     private void buildExperimental(int entryWidth) {
+        this.section("screen.m4cne.section.hardware_acceleration");
+        this.buildHardwareAcceleration(entryWidth);
+
         E2GeneratorCompat.Geography geography = E2GeneratorCompat.geography(Minecraft.getInstance().level);
         this.section("screen.m4cne.section.globe");
         if (!E2GeneratorCompat.present()) {
@@ -2259,6 +2266,95 @@ public final class MapSettingsPanel {
                     String.format(java.util.Locale.ROOT, "%,.0f", geography.northPoleZ())));
             this.label(Component.translatable("screen.m4cne.globe.info.hint"));
         }
+    }
+
+    /**
+     * Hardware acceleration block of the experimental page. Dedicated GPUs are
+     * detected in the background; when none exists the toggle and the adapter
+     * selector stay disabled with the reason as tooltip.
+     */
+    private void buildHardwareAcceleration(int entryWidth) {
+        GpuProbe.ensureProbed();
+        List<GpuAdapter> discrete = GpuProbe.discreteAdapters();
+        GpuProbe.State state = GpuProbe.state();
+        String reason = null;
+        if (state == GpuProbe.State.IDLE || state == GpuProbe.State.RUNNING) {
+            reason = "screen.m4cne.experimental.gpu_detecting";
+        } else if (state == GpuProbe.State.UNSUPPORTED) {
+            reason = "screen.m4cne.experimental.gpu_unsupported";
+        } else if (state == GpuProbe.State.FAILED) {
+            reason = "screen.m4cne.experimental.gpu_detect_failed";
+        } else if (discrete.isEmpty()) {
+            reason = "screen.m4cne.experimental.no_discrete_gpu";
+        } else if (!GlMapShader.available()) {
+            reason = "screen.m4cne.experimental.gpu_shader_unavailable";
+        }
+        // A player who already enabled the option must always be able to turn
+        // it back off, even when the device feature is unavailable right now.
+        this.lockedTooltipKey = ClientConfig.GPU_ACCELERATION.getAsBoolean() ? null : reason;
+        this.toggle("screen.m4cne.setting.gpu_acceleration", ClientConfig.GPU_ACCELERATION, () -> {
+            if (ClientConfig.GPU_ACCELERATION.getAsBoolean()) {
+                GpuPreference.apply(this.selectedGpuAdapter());
+            }
+            this.screen.requestSidebarRebuild();
+        });
+        this.valueButton("screen.m4cne.setting.gpu_adapter", entryWidth,
+                () -> this.gpuAdapterLabel(discrete), () -> this.cycleGpuAdapter(discrete));
+        this.lockedTooltipKey = null;
+
+        this.label(Component.translatable("screen.m4cne.experimental.gpu_current",
+                GpuProbe.activeRenderer()));
+        if (state == GpuProbe.State.DONE) {
+            for (GpuAdapter adapter : GpuProbe.adapters()) {
+                if (adapter.selectable()) {
+                    this.label(Component.literal((adapter.discrete() ? "\u2605 " : "\u2022 ") + adapter.name()));
+                }
+            }
+        }
+        GpuPreference.Status status = GpuPreference.lastStatus();
+        if (status != null) {
+            String key = switch (status) {
+                case APPLIED -> "screen.m4cne.experimental.gpu_applied";
+                case UNSUPPORTED -> "screen.m4cne.experimental.gpu_unsupported";
+                case NO_EXECUTABLE -> "screen.m4cne.experimental.gpu_no_executable";
+                case FAILED -> "screen.m4cne.experimental.gpu_apply_failed";
+            };
+            this.label(Component.translatable(key));
+        }
+        this.label(Component.translatable("screen.m4cne.experimental.gpu_restart_hint"));
+    }
+
+    private GpuAdapter selectedGpuAdapter() {
+        return GpuProbe.findByKey(ClientConfig.GPU_ADAPTER.get());
+    }
+
+    private Component gpuAdapterLabel(List<GpuAdapter> discrete) {
+        GpuAdapter selected = this.selectedGpuAdapter();
+        if (selected == null) {
+            return Component.translatable("screen.m4cne.setting.gpu_adapter.auto");
+        }
+        return Component.literal(selected.name());
+    }
+
+    private void cycleGpuAdapter(List<GpuAdapter> discrete) {
+        String current = ClientConfig.GPU_ADAPTER.get();
+        int index = -1;
+        for (int i = 0; i < discrete.size(); i++) {
+            if (discrete.get(i).key().equalsIgnoreCase(current)) {
+                index = i;
+                break;
+            }
+        }
+        int next = index + 1;
+        if (next >= discrete.size()) {
+            ClientConfig.GPU_ADAPTER.set("");
+        } else {
+            ClientConfig.GPU_ADAPTER.set(discrete.get(next).key());
+        }
+        if (ClientConfig.GPU_ACCELERATION.getAsBoolean()) {
+            GpuPreference.apply(this.selectedGpuAdapter());
+        }
+        this.screen.requestSidebarRebuild();
     }
 
     private void buildMinimapHud(int entryWidth) {

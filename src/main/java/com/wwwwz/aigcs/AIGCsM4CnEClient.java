@@ -8,6 +8,8 @@ import com.wwwwz.aigcs.client.claim.ClaimBoundaryRenderer;
 import com.wwwwz.aigcs.client.claim.ClaimStore;
 import com.wwwwz.aigcs.client.claim.ClaimSyncManager;
 import com.wwwwz.aigcs.client.hud.ClientHudOverlay;
+import com.wwwwz.aigcs.client.gpu.GlMapShader;
+import com.wwwwz.aigcs.client.gpu.GpuProbe;
 import com.wwwwz.aigcs.client.map.StructureScanController;
 import com.wwwwz.aigcs.client.map.WaypointSyncManager;
 import com.wwwwz.aigcs.client.preload.PreloadController;
@@ -35,6 +37,10 @@ public class AIGCsM4CnEClient {
         container.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
 
         modEventBus.addListener(ClientKeyBindings::register);
+        modEventBus.addListener(GlMapShader::onRegisterShaders);
+        // Adapter detection spawns a short lived PowerShell process; start it
+        // once in the background so the experimental settings page opens fast.
+        GpuProbe.ensureProbed();
 
         NeoForge.EVENT_BUS.addListener(ClientChunkRecorder::onClientTick);
         NeoForge.EVENT_BUS.addListener(ClientChunkRecorder::onLoggingOut);

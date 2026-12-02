@@ -17,6 +17,7 @@ import com.wwwwz.aigcs.client.chunk.ChunkQueryService;
 import com.wwwwz.aigcs.client.entity.ClientEntityMarkerCache;
 import com.wwwwz.aigcs.client.globe.GlobeCamera;
 import com.wwwwz.aigcs.client.globe.GlobeMapRenderer;
+import com.wwwwz.aigcs.client.gpu.GpuProbe;
 import com.wwwwz.aigcs.client.gui.widget.MapNumberField;
 import com.wwwwz.aigcs.client.hud.HudMode;
 import com.wwwwz.aigcs.client.map.CaveTileCache;
@@ -111,6 +112,9 @@ public final class WorldMapScreen extends Screen {
     private long lastClaimVersion = Long.MIN_VALUE;
     private int lastClaimSelectionSize = -1;
     private long lastClaimRebuildAt;
+    /** GPU probe result the experimental page was last rebuilt for. */
+    private int lastGpuVersion = Integer.MIN_VALUE;
+    private long lastGpuRebuildAt;
     /** Modifier of the running claim selection drag. */
     private int claimDragMode = CLAIM_DRAG_REPLACE;
     /** Page the settings column was last laid out for. */
@@ -206,6 +210,27 @@ public final class WorldMapScreen extends Screen {
         this.refreshWaypointPanel();
         this.refreshStructurePanel();
         this.refreshClaimPanel();
+        this.refreshGpuPanel();
+    }
+
+    /**
+     * Rebuilds the experimental page once the background GPU detection finished.
+     */
+    private void refreshGpuPanel() {
+        if (this.settingsPanel.page() != MapSettingsPage.EXPERIMENTAL) {
+            return;
+        }
+        int version = GpuProbe.version();
+        if (version == this.lastGpuVersion) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - this.lastGpuRebuildAt < 400L) {
+            return;
+        }
+        this.lastGpuVersion = version;
+        this.lastGpuRebuildAt = now;
+        this.requestSidebarRebuild();
     }
 
     /**

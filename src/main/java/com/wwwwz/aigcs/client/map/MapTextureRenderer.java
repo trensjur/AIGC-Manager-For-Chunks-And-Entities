@@ -10,6 +10,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.logging.LogUtils;
 import com.wwwwz.aigcs.client.ClientChunkStore;
 import com.wwwwz.aigcs.client.ClientConfig;
+import com.wwwwz.aigcs.client.gpu.GlMapShader;
 import com.wwwwz.aigcs.core.ChunkTile;
 import com.wwwwz.aigcs.util.MapColors;
 
@@ -68,7 +69,7 @@ public final class MapTextureRenderer {
     /** Immutable description of one texture bake. */
     private record Snapshot(int width, int height, ResourceLocation dimension, String worldKey, MapLayer layer,
             int sliceY, double minX, double minZ, double worldWidth, double worldHeight, boolean fixed,
-            double centerX, double centerZ, double zoom, boolean shading, double shadingStrength,
+            double centerX, double centerZ, double zoom, boolean shading, double shadingStrength, boolean gpu,
             int styleVersion, ChunkColorCache.BakeStyle bakeStyle) {
     }
 
@@ -98,6 +99,10 @@ public final class MapTextureRenderer {
     private int[] buffer = new int[0];
     private boolean dirty = true;
     private boolean smooth;
+    /** {@code true} when the current texture stores the shade byte in alpha. */
+    private boolean gpuPacked;
+    /** Mode used for the last submitted/drawn texture. */
+    private boolean lastGpuMode;
     private long lastBuildAt;
     private long lastStoreVersion = Long.MIN_VALUE;
     private int lastStyle = -1;
@@ -139,10 +144,25 @@ public final class MapTextureRenderer {
      */
     public void draw(GuiGraphics graphics, ClientLevel level, ResourceLocation dimension, MapCamera camera,
             int x, int y, int width, int height, MapLayer layer, int sliceY) {
+        boolean gpu = ClientConfig.GPU_ACCELERATION.getAsBoolean() && GlMapShader.available();
+        if (gpu != this.lastGpuMode) {
+            // The texture packing depends on the mode; force one rebuild before
+            // drawing again so a GPU packed alpha channel is never blitted.
+            this.lastGpuMode = gpu;
+            this.dirty = true;
+            this.hasSnapshot = false;
+            this.hasFixedSnapshot = false;
+        }
         this.updateViewState(camera);
         this.applyCompleted(dimension);
         this.ensureBuilt(level, dimension, camera, width, height, layer, sliceY);
         if (!this.hasSnapshot || this.textureId == null) {
+            return;
+        }
+        if (!gpu && this.gpuPacked) {
+            // A GPU packed result arrived after the mode was switched off.
+            this.hasSnapshot = false;
+            this.dirty = true;
             return;
         }
         double zoom = camera.zoom();
@@ -154,6 +174,14 @@ public final class MapTextureRenderer {
         int destHeight = (int) Math.ceil((this.builtMaxZ - this.builtMinZ) * zoom);
         if (destWidth <= 0 || destHeight <= 0) {
             return;
+        }
+        if (gpu && this.gpuPacked) {
+            double strength = ClientConfig.MAP_SHADING.getAsBoolean()
+                    ? ClientConfig.MAP_SHADING_STRENGTH.get()
+                    : 0.0D;
+            if (GlMapShader.draw(graphics, this.textureId, destX, destY, destWidth, destHeight, strength)) {
+                return;
+            }
         }
         // Full texture into the destination rectangle: the explicit texture size
         // keeps the UV range at 0..1, so the map can never tile into quadrants.
@@ -250,6 +278,7 @@ public final class MapTextureRenderer {
                 ClientChunkStore.get().worldKey(), layer, sliceY,
                 minX, minZ, worldWidth, worldHeight, false, camera.centerX(), camera.centerZ(), camera.zoom(),
                 ClientConfig.MAP_SHADING.getAsBoolean(), ClientConfig.MAP_SHADING_STRENGTH.get(),
+                ClientConfig.GPU_ACCELERATION.getAsBoolean() && GlMapShader.available(),
                 ChunkColorCache.get().styleVersion(), ChunkColorCache.BakeStyle.capture()));
     }
 
@@ -323,6 +352,7 @@ public final class MapTextureRenderer {
         }
         this.buffer = result.pixels();
         this.upload();
+        this.gpuPacked = spec.gpu();
         if (spec.fixed()) {
             this.hasFixedSnapshot = true;
             this.hasSnapshot = false;
@@ -357,6 +387,7 @@ public final class MapTextureRenderer {
                 "m4cne/world_map_" + NEXT_ID.incrementAndGet(), this.texture);
         this.smooth = ClientConfig.MAP_SMOOTH_TEXTURE.getAsBoolean();
         this.texture.setFilter(this.smooth, false);
+        this.gpuPacked = false;
         this.dirty = true;
         this.hasSnapshot = false;
         this.hasFixedSnapshot = false;
@@ -448,7 +479,7 @@ public final class MapTextureRenderer {
         this.submitSnapshot(new Snapshot(this.textureWidth, this.textureHeight, dimension,
                 ClientChunkStore.get().worldKey(), layer, sliceY,
                 minX, minZ, worldWidth, worldHeight, true, 0.0D, 0.0D, 1.0D,
-                ClientConfig.MAP_SHADING.getAsBoolean(), ClientConfig.MAP_SHADING_STRENGTH.get(),
+                ClientConfig.MAP_SHADING.getAsBoolean(), ClientConfig.MAP_SHADING_STRENGTH.get(), false,
                 ChunkColorCache.get().styleVersion(), ChunkColorCache.BakeStyle.capture()));
         // Never let the normal flat map draw pin this whole planet snapshot; the
         // next flat frame rebuilds the view sized texture as usual.
@@ -532,6 +563,9 @@ public final class MapTextureRenderer {
         ResourceLocation dimension = spec.dimension();
         boolean shading = spec.shading() && spec.shadingStrength() != 0.0D;
         double shadingStrength = spec.shadingStrength();
+        // GPU mode stores the shade byte in the texture alpha and lets the
+        // shader scale the colour per screen pixel.
+        boolean gpuPacked = spec.gpu();
         // One scratch buffer for every chunk of this bake; TileShading overwrites
         // all 256 entries, so it can be reused without clearing.
         byte[] shade = shading ? new byte[ChunkTile.AREA] : null;
@@ -607,9 +641,15 @@ public final class MapTextureRenderer {
                     }
                     if (shade != null) {
                         int value = shade[tileIndex];
-                        if (value != 0) {
+                        if (gpuPacked) {
+                            // The shader reconstructs the shade factor from the
+                            // alpha channel; 128 is a flat column.
+                            color = (color & 0x00FFFFFF) | (((value + 128) & 0xFF) << 24);
+                        } else if (value != 0) {
                             color = MapColors.scaleAbgr(color, 1.0D + value / 160.0D * shadingStrength);
                         }
+                    } else if (gpuPacked) {
+                        color = (color & 0x00FFFFFF) | 0x80000000;
                     }
                     buffer[rowOffset + pixelX] = color;
                 }
@@ -643,6 +683,7 @@ public final class MapTextureRenderer {
         ResourceLocation dimension = spec.dimension();
         int width = spec.width();
         int height = spec.height();
+        boolean gpuPacked = spec.gpu();
         for (int pixelZ = 0; pixelZ < height; pixelZ++) {
             int chunkZ = blockZByRow[pixelZ] >> 4;
             int rowOffset = pixelZ * width;
@@ -653,6 +694,10 @@ public final class MapTextureRenderer {
                 if (chunkX != lastChunkX) {
                     lastChunkX = chunkX;
                     color = colorAt(store, caveCache, colorCache, spec, chunkX, chunkZ, caveLayer);
+                    if (gpuPacked && color != 0) {
+                        // No per-chunk shade is available at this zoom; flat shade.
+                        color = (color & 0x00FFFFFF) | 0x80000000;
+                    }
                 }
                 if (color != 0) {
                     buffer[rowOffset + pixelX] = color;
